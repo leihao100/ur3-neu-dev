@@ -1,0 +1,16 @@
+# pick3d (scan-and-pick skills, calibration) and bimanual/; Python 3.11. Versions are the ones it was run with.
+numpy==1.26.4
+opencv-python==4.11.0.86
+open3d==0.20.0
+pyrealsense2==2.59.1.11053
+ur-rtde==1.6.5
+pyserial==3.5
+pillow==12.3.0
+
+# optional
+#   openai==3.37.0       pick3d/gpt_planner.py --backend api, and the agent-harness manager on an OpenAI-compatible server
+#   scipy==1.14.1        agent-harness MuJoCo twin (with the three below)
+#   mujoco==4.0.1
+#   h5py==3.16.0
+#   imageio==2.38.1
+#   openpi-client, websockets   bimanual/ policy inference (see docs/bimanual_inference.md)

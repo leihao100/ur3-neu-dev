@@ -1,0 +1,41 @@
+.venv/
+__pycache__/
+*.py[cod]
+.claude/
+
+# ---- pick3d: keep code, current calibrations, gripper masks and the benchmark scenes ----
+# raw calibration captures and recordings (GBs)
+pick3d/calib_runs/
+pick3d/recordings/
+# runtime outputs
+pick3d/rsi/
+pick3d/bench_task_results/
+pick3d/last_scan*.ply
+pick3d/*_preview.png
+# backups of earlier calibrations and calibration intermediates
+pick3d/*.2026????_??????.json
+pick3d/*_before_*.json
+pick3d/*_old_position.json
+pick3d/handeye_right_all11.json
+pick3d/handeye_right_1713_all18.json
+pick3d/handeye_*_samples*.npz
+pick3d/gripper_mask_*_open500.png
+# saved task / planner runs: only the snapshots of the benchmark scenes (pick3d/bench_task.py A-I) and test scenes
+pick3d/task_runs/**
+pick3d/gpt_runs/**
+!pick3d/task_runs/
+!pick3d/gpt_runs/
+!pick3d/task_runs/20261027_165446/
+!pick3d/task_runs/20261027_164314/
+!pick3d/task_runs/20261027_165325/
+!pick3d/gpt_runs/20261023_170726/
+!pick3d/gpt_runs/20261023_174135/
+!pick3d/gpt_runs/20261023_165953/
+!pick3d/gpt_runs/20261023_170133/
+!pick3d/gpt_runs/20261023_170617/
+!pick3d/gpt_runs/20261023_173159/
+# scenes of the agent-harness ur3/ unit tests
+!pick3d/task_runs/20261110_155204_cubes/
+!pick3d/task_runs/20261111_193407_stack3/
+!pick3d/task_runs/*/snapshot.npz
+!pick3d/gpt_runs/*/snapshot.npz

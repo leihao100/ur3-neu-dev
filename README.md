@@ -1,4 +1,17 @@
-# UR3 LIBERO-Format Pipeline
+# UR3 rig: teleoperation, policy inference and scan-and-pick skills
+
+Code for two Universal Robots UR3 arms (CB3) with DH AG-105 grippers and Intel RealSense cameras.
+
+| Part | Where | Docs |
+|---|---|---|
+| Teleop data collection and single-arm π0 / π0.5 inference (LIBERO format) | `lerobot_ur3_record.py`, `tcp_infer.py` | [LIBERO-format pipeline](#libero-format-pipeline) |
+| Bimanual π0.5 inference | `bimanual/`, `ur3_bimanual_*.py` | [docs/bimanual_inference.md](docs/bimanual_inference.md) |
+| **pick3d**: 3D-perception pick and place, smooth motion, calibration | `pick3d/` | [pick3d](#pick3d-scan-and-pick-skills) |
+
+The language agent that plans multi-step tasks with the pick3d skills is in
+[agent-harness](https://github.com/leihao100/agent-harness) (`ur3/`); it uses this repository as its robot side.
+
+## LIBERO-format pipeline
 
 End-to-end data collection and policy inference for a Universal Robots UR3 with a 3DConnexion SpaceMouse and RS485 industrial gripper. Datasets and inference observations conform to the LIBERO LeRobot schema, so a fine-tuned `openpi` `pi0` / `pi0.5` checkpoint can drive the arm directly.
 
@@ -297,6 +310,88 @@ python3 3DConnexion_UR3_Teleop_Gripper.py    # teleop with RS485 gripper
 ```
 
 Gripper control: SpaceMouse **left button** closes, **right button** opens. `Ctrl+C` stops gracefully.
+
+## pick3d: scan-and-pick skills
+
+The top D435i finds the objects on the table, the wrist D405 scans one close up, and the arm picks and
+places it on smooth streamed trajectories. Everything is expressed in the arm's base frame.
+
+```
+top D435i photo ──► scene_high: objects, heights, free place cells
+                                   │
+click / task / agent ──► pick.py: wrist D405 views ──► ICP-aligned point cloud ──► box top-face fit ──► grasp
+                                   │
+             motion.py + trajectory.py + ur3_ik.py ──► servoJ stream (125 Hz) ──► UR3 + DH gripper
+```
+
+### Rig
+
+- UR3 CB3 (PolyScope 3.x) over RTDE (`ur_rtde`); IPs and gripper serial ports in `bimanual/config.py`
+  (right 192.168.0.112, left 192.168.0.113). Enable Remote Control on the pendant.
+- DH AG-105-145 gripper, Modbus RTU over RS485 (`bimanual/gripper.py`); the user needs read/write on the
+  serial device (e.g. the `dialout` group).
+- One RealSense D405 on each wrist, one D435i above the table (serials in `bimanual/config.py`), on USB 3.
+- TCP = the fingertips, 0.215 m from the flange (`TCP_OFFSET` in `pick3d/pick.py`). The scripts set it;
+  the TCP configured on the pendant is not used.
+
+### Install
+
+```bash
+uv venv --python 3.11 .venv
+uv pip install --python .venv -r requirements-pick3d.txt
+```
+
+### Offline checks (no robot, no cameras)
+
+```bash
+.venv/bin/python -m unittest pick3d.test_motion pick3d.test_guard pick3d.test_rsi pick3d.test_survey
+```
+
+The planner benchmark replays saved top-camera scenes; the nine scenes it uses (`pick3d/gpt_runs/*`,
+`pick3d/task_runs/*`, `snapshot.npz` only) are in the repository, the raw run directories are not:
+
+```bash
+.venv/bin/python pick3d/bench_task.py --backend codex --set heldout   # codex | api (OpenAI) | local (vLLM, pick3d/serve_qwen.sh)
+```
+
+### On the robot
+
+```bash
+.venv/bin/python pick3d/pick.py --arm right --click --dry-run   # click object + place spot in the top camera; scan only
+.venv/bin/python pick3d/pick.py --arm right --click              # pick and place
+pick3d/pick_fast.sh --vmax 0.4 --amax 1.5                        # single object, straight air moves (full speed without the limits)
+.venv/bin/python pick3d/task_pick.py "..."                       # a language task as a list of pick / place steps
+```
+
+`pick.py --help` lists the rest (stacking several objects with `--count`, speed limits, scan views, fusion
+mode, executor, `--targets` / `--receipt` for programmatic use by the agent).
+
+### Files
+
+| Area | Files |
+|---|---|
+| Perception | `scene_high.py` (top camera → objects, heights, free cells), `fusion.py` (wrist-view ICP alignment, TSDF), `rs_util.py` (camera start with automatic hardware reset) |
+| Picking | `pick.py` (scan, grasp, carry, place), `survey.py` (one wrist look at every object before a task), `task_pick.py`, `gpt_planner.py`, `gpt_pick.py` (language tasks) |
+| Motion | `motion.py` (executors), `trajectory.py` (smoothed continuous trajectories), `ur3_ik.py` (elbow-up IK), `ur3_reach.py`, `guard.py` (no moves behind the base, wrist winding), `arm_home.py` |
+| Calibration | `calib_handeye_auto.py` (wrist hand-eye from the scene, no board), `calib_record.py` + `calib_handeye.py` (with a ChArUco board, `charuco_7x5_30mm_A4.pdf`), `calib_high_auto.py` / `calib_high.py` (top camera), `make_gripper_mask.py`, `dual_frame.py` (two arms), `touch_table.py` |
+| Self-correction | `rsi.py` (fits small corrections from logged runs; never rewrites calibration files) |
+| Benchmarks, tools | `bench_task.py`, `bench_planner.py`, `analyze_servo.py`, `serve_qwen.sh` (vLLM; `VLLM` = the vllm executable, default on `PATH`) |
+| Tests | `test_motion.py`, `test_guard.py`, `test_rsi.py`, `test_survey.py` |
+
+### Rig-specific data in `pick3d/`
+
+| File | Contents | Made by |
+|---|---|---|
+| `handeye_<arm>.json` | wrist D405 in the flange frame | `calib_handeye_auto.py` (or `calib_record.py` + `calib_handeye.py --recording`) |
+| `cam_high_<arm>.json` | top D435i in the arm's base frame | `calib_high_auto.py` (or `calib_high.py`) |
+| `gripper_mask_<arm>.png` | finger pixels of the wrist view | `make_gripper_mask.py` |
+| `dual_frame.json` | left base in the right base frame | `dual_frame.py` (`--measured` for a taped distance) |
+| `home_<arm>.json` | home joints | `arm_home.py --set` |
+| `table_<arm>.json`, `xy_offset_<arm>.json` | scanned table height, taught x-y offset | `pick.py` (`--teach-offset`), `touch_table.py` |
+
+They were measured on our rig. On another rig redo them in this order: gripper mask, hand-eye, top camera,
+two-arm frame, homes (agent-harness `scripts/ur3_real.sh mask | handeye | calib | dual | sethome` wraps them).
+Raw calibration captures, recordings and run outputs stay local (`.gitignore`).
 
 ## References
 
