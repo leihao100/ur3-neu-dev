@@ -1,9 +1,14 @@
-"""RealSense pipeline start with one automatic hardware reset.
+"""RealSense pipeline start: waits out a camera another program is using, and resets a half-alive one.
 
-After a USB drop-out and re-enumeration a D405 can come back half-alive: it is listed, but
-setting any stream format fails (xioctl VIDIOC_S_FMT errno=5). hardware_reset() reboots the
-camera firmware and fixes it; this does that once, waits for the camera to re-appear and
-starts again.
+Busy (errno 16, VIDIOC_S_FMT "Device or resource busy"): another process has the camera open (a live
+viewer, a pick.py still running in another terminal, another user's program). A hardware reset does not
+help then - it only cuts that program's stream - so this waits up to BUSY_WAIT_S, trying again every
+second, and then says so.
+
+Half-alive (any other start failure): after a USB drop-out and re-enumeration a D405 can come back listed
+but refusing every stream format (errno 5). hardware_reset() reboots the camera firmware and fixes it;
+this does that once, waits for the camera to re-appear and keeps trying while its video nodes settle (a
+start right after it re-appears can still hit the old /dev/videoN: "No such file or directory").
 """
 
 import time
@@ -11,6 +16,7 @@ import time
 import pyrealsense2 as rs
 
 REENUM_TIMEOUT_S = 15.0
+BUSY_WAIT_S = 20.0
 
 
 def _find(serial):
@@ -23,24 +29,52 @@ def _find(serial):
     return None
 
 
+def _busy(exc) -> bool:
+    t = str(exc)
+    return "errno=16" in t or "resource busy" in t.lower()
+
+
+def _retry(pipe, cfg, seconds):
+    """pipe.start(cfg) every second until it works or `seconds` pass -> (profile or None, last error)."""
+    deadline, last = time.monotonic() + seconds, None
+    while True:
+        try:
+            return pipe.start(cfg), None
+        except RuntimeError as exc:
+            last = exc
+        if time.monotonic() > deadline:
+            return None, last
+        time.sleep(1.0)
+
+
 def start(pipe: rs.pipeline, cfg: rs.config, serial: str) -> rs.pipeline_profile:
-    """pipe.start(cfg); on failure hardware-reset camera `serial`, wait for it, try once more."""
+    """pipe.start(cfg); a busy camera is waited for, a half-alive one is hardware-reset (once)."""
     try:
         return pipe.start(cfg)
     except RuntimeError as exc:
-        dev = _find(serial)
-        if dev is None:
+        if _find(serial) is None:
             raise RuntimeError(f"RealSense {serial} not connected ({exc})") from exc
+        if _busy(exc):
+            print(f"[camera] {serial} is in use by another program; waiting up to {BUSY_WAIT_S:.0f} s "
+                  "(close any live viewer / other script using it)")
+            profile, last = _retry(pipe, cfg, BUSY_WAIT_S)
+            if profile is not None:
+                return profile
+            raise RuntimeError(f"RealSense {serial} is still in use by another program after {BUSY_WAIT_S:.0f} s "
+                               f"({last}); close it - `sudo fuser -v /dev/video*` shows which process has it "
+                               "(sudo: also other users' processes)") from exc
         print(f"[camera] {serial} failed to start ({exc}); hardware reset and retry")
-        dev.hardware_reset()
+        _find(serial).hardware_reset()
         time.sleep(3.0)  # it drops off USB first
         deadline = time.monotonic() + REENUM_TIMEOUT_S
         while _find(serial) is None:
             if time.monotonic() > deadline:
                 raise RuntimeError(f"RealSense {serial} did not come back after a hardware reset") from exc
             time.sleep(0.5)
-        time.sleep(1.0)
-        return pipe.start(cfg)
+        profile, last = _retry(pipe, cfg, REENUM_TIMEOUT_S)  # (its video nodes can take a moment to settle)
+        if profile is None:
+            raise RuntimeError(f"RealSense {serial} came back after a hardware reset but does not start: {last}") from exc
+        return profile
 
 
 def set_preset(sensor, name: str) -> str:

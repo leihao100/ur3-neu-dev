@@ -167,5 +167,92 @@ class MoverTest(unittest.TestCase):
         self.assertEqual([w.pose[0] for w in motion.remaining(W, [0, 0, 0], [0.02, 0, 0])], [0.1, 0.2, 0.3])
 
 
+
+class FaceCam:
+    """A wrist camera at the TCP (T_tcp_cam = I) that sees one square top face; it reads `e` off (TCP x, y)."""
+    sync = True
+
+    def __init__(self, arm, centre, side, e):
+        self.arm, self.centre, self.side, self.e = arm, np.asarray(centre, float), side, np.r_[e, 0.0]
+        u = np.linspace(-side / 2, side / 2, 40)
+        self.grid = np.stack(np.meshgrid(u, u), -1).reshape(-1, 2)
+
+    def points_cam(self, near=0.07, far=0.5, frames=5, on_frame=None):
+        if on_frame is not None:
+            on_frame(None)
+        T = ur3_ik.pose_T(self.arm.getActualTCPPose())
+        P = self.centre + np.c_[self.grid, np.zeros(len(self.grid))] @ T[:3, :3].T  # (face square in the tool axes)
+        return (P - T[:3, 3]) @ T[:3, :3] + self.e, None
+
+
+class DescentLookTest(unittest.TestCase):
+    def test_the_correction_is_folded_into_the_descent(self):
+        """Coming down 12 cm onto a grasp pose with the object 4 mm off along x (closing axis, camera error
+        known: +1 mm) and 2 mm along y (not known: left): the arm ends 4 mm over, without stopping to look."""
+        from pick3d import fine_grasp
+        arm = FakeArm(HOME)
+        m = motion.Mover(arm, arm, motion.Profile(), verbose=False)
+        tcp = ur3_ik.pose_T(TCP)
+        T0 = ur3_ik.fk(HOME, tcp)
+        T_g = T0.copy()
+        T_g[:3, 3] += 0.12 * T0[:3, 2]  # down the tool axis
+        depth, off = 0.03, np.array([0.004, -0.002])
+        centre = T_g[:3, 3] + T_g[:3, :3] @ np.r_[off, -depth]
+        cam = FaceCam(arm, centre, 0.04, [0.001, 0.0])
+        look = fine_grasp.DescentLook(cam, np.eye(4), arm, m, T_g, (0.02, 0.02), depth, [0.001, 0.0],
+                                      [True, False], size=(0.04, None))
+        m.watch = look.start()
+        self.assertTrue(m.go([m.approach(list(np.r_[T_g[:3, 3], trajectory.log_so3(T_g[:3, :3])]))], "descend"))
+        m.watch = None
+        look.close()
+        self.assertEqual(look.status, "folded", look.why)
+        end = T_g[:3, :3].T @ (ur3_ik.fk(arm.q, tcp)[:3, 3] - T_g[:3, 3])
+        np.testing.assert_allclose(end, [0.004, 0.0, 0.0], atol=3e-4)
+        self.assertGreater(min(r["up_mm"] for r in look.readings), (depth + fine_grasp.LOOK_ABOVE_TOP) * 1000)
+
+
+    def test_threaded_with_frame_timestamps(self):
+        """The real camera's way: a worker thread, 30 fps frames stamped with host time ~30 ms before they
+        arrive, the servo loop at its real 8 ms period."""
+        import threading
+        import time as rtime
+        from pick3d import fine_grasp
+
+        class RealTimeArm(FakeArm):
+            def waitPeriod(self, t):
+                rtime.sleep(trajectory.DT)
+
+        class LaggedCam(FaceCam):
+            sync = False
+            lock = threading.Lock()
+
+            def points_cam(self, near=0.07, far=0.5, frames=5, on_frame=None):
+                rtime.sleep(1 / 30)
+                t = rtime.time() - 0.03  # exposed 30 ms ago; the arm has moved on since
+                pts = FaceCam.points_cam(self, near, far, frames, None)  # (seen as of now: close enough
+                if on_frame is not None:                                 # along the tool axis)
+                    on_frame(t)
+                return pts
+
+        arm = RealTimeArm(HOME)
+        m = motion.Mover(arm, arm, motion.Profile(), verbose=False)
+        tcp = ur3_ik.pose_T(TCP)
+        T0 = ur3_ik.fk(HOME, tcp)
+        T_g = T0.copy()
+        T_g[:3, 3] += 0.12 * T0[:3, 2]
+        depth = 0.03
+        centre = T_g[:3, 3] + T_g[:3, :3] @ np.r_[-0.005, 0.0, -depth]
+        cam = LaggedCam(arm, centre, 0.04, [0.0, 0.0])
+        look = fine_grasp.DescentLook(cam, np.eye(4), arm, m, T_g, (0.02, 0.02), depth, [0.0, 0.0],
+                                      [True, True], size=(0.04, 0.04))
+        m.watch = look.start()
+        self.assertTrue(m.go([m.approach(list(np.r_[T_g[:3, 3], trajectory.log_so3(T_g[:3, :3])]))], "descend"))
+        m.watch = None
+        look.close()
+        self.assertEqual(look.status, "folded", look.why)
+        end = T_g[:3, :3].T @ (ur3_ik.fk(arm.q, tcp)[:3, 3] - T_g[:3, 3])
+        np.testing.assert_allclose(end, [-0.005, 0.0, 0.0], atol=5e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

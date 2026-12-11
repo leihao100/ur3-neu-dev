@@ -37,6 +37,9 @@ NEAR = 0.12  # m; an obstacle this close to a look pose raises it
 LOOK_CLEAR = 0.04  # m; fingertips above everything near the look pose
 HEIGHT_TOL = 0.025  # m; the wrist-measured top must agree with the top camera's this well
 FAR = 0.5  # m; wrist depth range used by the scan (WristDepth far)
+RELOOK = 0.025  # m; found this far from where it was looked for: one more shot straight above it (seen off to
+#                the side it is partly hidden by the fingers / its own side: its footprint and centre are off)
+SHIFT_MAX = 0.12  # m; a wrist-vs-top-camera shift larger than this is no calibration drift (not followed)
 BASE_KEEP = ur3_reach.INNER + 0.03  # m; a transit line closer to the base axis than this...
 BASE_ROUND = ur3_reach.INNER + 0.08  # ...gets a waypoint this far out, on the side it passes
 
@@ -148,24 +151,57 @@ def plan(objects, obstacles, start_pose, T_tcp_cam, pick):
     return out, back
 
 
+def relook(found, m, point, obstacles, T_tcp_cam, rtde_r, mover, pick):
+    """Move the camera straight above `found` (the first reading of the object) -> True, or None when that
+    look or the way there is out of reach / the move fails (the first reading is kept)."""
+    target = np.array([found[0], found[1], float(m["top_z"])])
+    now = rtde_r.getActualTCPPose()
+    try:
+        look = look_for(target, obstacles, T_tcp_cam, now, pick)
+    except RuntimeError:
+        return None
+    way, _ = transit(now, look, obstacles)
+    if reach_problem(way, now) or guard.point_problem(np.r_[found[:2], point[2:]], "it"):
+        return None
+    if not mover.go([mover.travel(p) for p in way[:-1]] + [mover.travel(way[-1], stop=True)], "look again"):
+        return None
+    return True
+
+
 def measure(pcd, point, R_ref, rest_h, depth, clearance, pick):
     """One object from a wrist cloud (base frame): its grasp and geometry, as pick.py plans it.
     Raises RuntimeError when it is not found or does not match the top camera's height."""
+    from pick3d import insert
     point = np.asarray(point, float)
-    obj, table_z, plane = pick.find_object(pcd, point[:2])
+    small = 0.005 <= point[2] < insert.SMALL_H  # a small part (a 2 cm nut): lower floors, grasped low
+    obj, table_z, plane = pick.find_object(pcd, point[:2], expect_h=float(point[2]) if point[2] >= 0.005 else None,
+                                           small=small)
     info = {}
-    T, width, top_z = pick.plan_grasp(obj, table_z, R_ref, depth, clearance, 0.0, plane=plane, info=info,
-                                      scene=np.asarray(pcd.points))
+    T, width, top_z = pick.plan_grasp(obj, table_z, R_ref, depth, pick.grasp_clearance(obj, table_z, clearance), 0.0,
+                                      plane=plane, info=info, scene=np.asarray(pcd.points))
     h = float(top_z - table_z)
     if abs(h - point[2]) > HEIGHT_TOL:
         raise RuntimeError(f"top {h * 100:.1f} cm above the table, the top camera saw {point[2] * 100:.1f} cm: "
                            "not the same object?")
     bottom_z = float(table_z + (max(0.0, rest_h - pick.REST_MARGIN) if rest_h > pick.TABLE_SNAP else 0.0))
-    return {"T_grasp": T.tolist(), "width": float(width), "width_alt": info.get("width_alt"),
+    return {"T_grasp": T.tolist(), "width": float(width), "width_alt": info.get("width_alt"), "round": bool(info.get("round")),
             "top_z": float(top_z), "bottom_z": bottom_z, "table_z": float(table_z),
             "size": sorted([float(width), float(info.get("width_alt") or width)], reverse=True),
             "height": float(top_z - bottom_z), "graspable": bool(width <= pick.MAX_GRASP_WIDTH),
-            "xy_shift": float(np.linalg.norm(T[:2, 3] - point[:2]))}
+            "xy_shift": float(np.linalg.norm(T[:2, 3] - point[:2])), "pocket": _pocket(obj, insert)}
+
+
+def _pocket(obj, insert):
+    """A square pocket in the object's top surface (a block a small part goes into), or None."""
+    P = np.asarray(obj.points)
+    bt = insert.block_top(P)
+    if bt is None or np.ptp(P[:, 0]) < 0.03:
+        return None
+    pk = insert.pocket(P, bt[0], bt[1])
+    if pk is None:
+        return None
+    return {"xy": pk["xy"].tolist(), "size_mm": float(np.mean(pk["size"]) * 1000),
+            "depth_mm": None if pk["floor"] is None else float((bt[0] - pk["floor"]) * 1000)}
 
 
 def main():
@@ -232,7 +268,7 @@ def main():
     gripper.open_jaw()  # the gripper pixel mask was made with the jaw open
     cam = pick.WristDepth(getattr(DEFAULT_RUN_CONFIG.cameras, f"cam_{args.arm}_wrist"),
                           os.path.join(here, f"gripper_mask_{args.arm}.png"))
-    t0, tables, moved, failed = time.monotonic(), [], True, 0
+    t0, tables, moved, failed, shifts = time.monotonic(), [], True, 0, []
     obstacles = [list(map(float, o)) for o in tg.get("obstacles", [])]
     try:
         if not mover.unwind():  # a wrist wound by a full turn or more: undone before the looks
@@ -244,9 +280,20 @@ def main():
                 result["objects"][oid] = {"error": v["skip"]}
                 print(f"[survey] object {oid}: skipped - {v['skip']}")
                 continue
+            # the top camera's drift as measured so far (each wrist reading minus its photo position): the
+            # later looks and searches follow it, so a camera some cm off still finds its objects
+            d = np.median(shifts, axis=0) if shifts else np.zeros(2)
+            point = np.array(v["point"], float)
+            point[:2] += d
+            look_v = list(map(float, v["look"]))
+            look_v[0] += float(d[0])
+            look_v[1] += float(d[1])
+            if shifts:
+                print(f"[survey] object {oid}: looked for {np.linalg.norm(d) * 1000:.0f} mm from the top camera's "
+                      f"position (the shift measured on {len(shifts)} object(s))")
             # from where the arm really is (an earlier look may have been skipped or not reached)
             now = rtde_r.getActualTCPPose()
-            way, _ = transit(now, v["look"], obstacles)
+            way, _ = transit(now, look_v, obstacles)
             why = reach_problem(way, now)
             if why:
                 result["objects"][oid] = {"error": f"way there out of reach: {why}"}
@@ -263,12 +310,28 @@ def main():
                 continue
             try:
                 pcd, look = pick.scan(mover, rtde_r, cam, T_tcp_cam, z_offset, xy_offset=xy_offset,
-                                      focus_xy=v["point"][:2])
-                m = measure(pcd, v["point"], R_ref, v["rest_h"], args.depth, args.clearance, pick)
+                                      focus_xy=point[:2])
+                m = measure(pcd, point, R_ref, v["rest_h"], args.depth, args.clearance, pick)
+                found = np.array(m["T_grasp"])[:3, 3]
+                off = float(np.linalg.norm(found[:2] - point[:2]))
+                if off > RELOOK:
+                    again = relook(found, m, point, obstacles, T_tcp_cam, rtde_r, mover, pick)
+                    if again is not None:
+                        print(f"[survey] object {oid}: found {off * 1000:.0f} mm from where it was looked for: "
+                              "one more shot straight above it")
+                        point2 = point.copy()
+                        point2[:2] = found[:2]
+                        pcd, look = pick.scan(mover, rtde_r, cam, T_tcp_cam, z_offset, xy_offset=xy_offset,
+                                              focus_xy=point2[:2])
+                        m = measure(pcd, point2, R_ref, v["rest_h"], args.depth, args.clearance, pick)
             except RuntimeError as e:
                 result["objects"][oid] = {"error": str(e)}
                 print(f"[survey] object {oid}: {e}")
                 continue
+            m["xy_shift"] = float(np.linalg.norm(np.array(m["T_grasp"])[:2, 3] - np.asarray(v["point"][:2], float)))
+            sh = np.array(m["T_grasp"])[:2, 3] - np.asarray(v["point"][:2], float)
+            if np.linalg.norm(sh) <= SHIFT_MAX:
+                shifts.append(sh)
             result["objects"][oid] = m
             tables.append(m["table_z"])
             print(f"[survey] object {oid}: {m['size'][0] * 100:.1f} x {m['size'][1] * 100:.1f} cm, "
@@ -283,6 +346,8 @@ def main():
         ok = [o for o in result["objects"].values() if "error" not in o]
         result["status"] = "done" if moved else "partial"
         result["seconds"] = time.monotonic() - t0
+        if shifts:
+            result["top_shift"] = np.median(shifts, axis=0).tolist()
         if tables:
             result["table_z"] = float(np.median(tables))
             with open(pick.table_file(args.arm), "w") as f:

@@ -229,6 +229,10 @@ class Mover:
         # setTcp() can still return the old one, and the inferred one absorbs the ~1 mm gap between
         # the nominal and the controller's kinematics.
         self.tcp = list(tcp) if tcp is not None else list(rtde_c.getTCPOffset())
+        # watch: an object with tick(i, rows) -> None | (a, new_rows), called every period of a servoJ stream
+        # (cheap: it must not hold up the 8 ms loop); new_rows replace rows[a:] (a > i, same length), e.g. a
+        # correction folded into the rest of a descent (fine_grasp.DescentLook). None: nothing watches.
+        self.watch = None
 
     def travel(self, pose: Sequence[float], stop: bool = False) -> Waypoint:
         return Waypoint(list(pose), self.profile.travel, stop)
@@ -400,7 +404,8 @@ class Mover:
         try:
             t0 = time.monotonic()
             ok = True
-            for row in rows:
+            watch = self.watch if joint else None
+            for i, row in enumerate(rows):
                 tick = self._c.initPeriod()
                 now = time.perf_counter()
                 if t_last is not None:
@@ -414,6 +419,10 @@ class Mover:
                     ok = False
                 if not ok:
                     break
+                if watch is not None:
+                    swap = watch.tick(i, rows)
+                    if swap is not None and i < swap[0] and swap[0] + len(swap[1]) == len(rows):
+                        rows[swap[0]:] = swap[1]  # (one list operation: the loop never sees half of it)
                 self._c.waitPeriod(tick)
             t_stream = time.monotonic() - t0
             settled = False

@@ -81,6 +81,7 @@ class SceneObject:
     on: "SceneObject" = field(default=None, repr=False)  # the layer it rests on (None: the table)
     layers: int = 1  # number of layers of the stack it is part of
     group_uv: tuple = None  # the stack's label pixel (ids of a stack's layers follow each other)
+    small: bool = False  # a small part (~1-4 cm, lower than OBJ_MIN_H + a bit): found by _small_parts
 
     @property
     def own_height(self):
@@ -631,11 +632,96 @@ def _make_object(s, pts, hh, px, size, ang, table, arm_reach, bases=((0.0, 0.0),
                        _in_reach(xy, arm_reach, bases), tuple(px.mean(0).astype(int)), hull)
 
 
-def parse(s: Snapshot, arm_reach=REACH, only_reachable=True, max_h=None, bases=None, extra_tips=()):
+SMALL_BAND = (0.005, 0.03)  # m; height band of small parts (a 20 x 20 x 10 mm nut) below OBJ_MIN_H's objects
+SMALL_SIDE = (0.015, 0.04)  # m; their footprint's long side
+SMALL_SHORT = 0.012  # m; ...and short side
+SMALL_ASPECT = 1.6  # long / short at most (the rig's photos: table-edge and noise slivers are 2-3 x longer)
+SMALL_MIN_PTS = 20  # points (2 px step)
+SMALL_MIN_TOP = 0.007  # m; their top (95th percentile) at least this far above the table
+SMALL_CONTRAST = 12.0  # Lab distance from the table around them (the table's depth noise has the table's colour)
+SMALL_EDGE_PX = 25  # px; a small cluster this close (in the image) to a bigger object's outline is its edge
+SMALL_CLEAR = 0.015  # m; points this close to a bigger object belong to it (its edge, its shadow)
+
+
+def _small_parts(s, P, h, uv, keep, table, objects, big_pts, arm_reach, bases):
+    """Small parts lying on the table that the main pass (h > OBJ_MIN_H, >= MIN_PTS) does not see: low,
+    small clusters that differ in colour from the table around them. keep: points outside the grippers."""
+    sel = keep & (h > SMALL_BAND[0]) & (h < SMALL_BAND[1])
+    if sel.sum() < SMALL_MIN_PTS:
+        return []
+    if len(big_pts):
+        from scipy.spatial import cKDTree
+        d, _ = cKDTree(big_pts[:, :2]).query(P[sel, :2], distance_upper_bound=SMALL_CLEAR)
+        idx = np.where(sel)[0][~np.isfinite(d)]
+    else:
+        idx = np.where(sel)[0]
+    if len(idx) < SMALL_MIN_PTS:
+        return []
+    pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P[idx]))
+    lab = np.array(pc.cluster_dbscan(eps=0.006, min_points=6))
+    # the bigger objects' outlines in the image, grown: mixed-depth pixels along an occlusion edge (behind a tall
+    # object, as the oblique D435i sees it) come out as low small clusters touching that outline
+    near_big = np.zeros(s.color.shape[:2], np.uint8)
+    for b in objects:
+        if b.hull is not None and len(b.hull) >= 3:
+            cv2.fillPoly(near_big, [np.asarray(b.hull, np.int32).reshape(-1, 1, 2)], 1)
+    near_big = cv2.dilate(near_big, np.ones((SMALL_EDGE_PX, SMALL_EDGE_PX), np.uint8))
+    out = []
+    for k in [k for k in np.unique(lab) if k >= 0]:
+        m = idx[lab == k]
+        if len(m) < SMALL_MIN_PTS or np.percentile(h[m], 95) < SMALL_MIN_TOP:
+            continue
+        size, ang = _footprint(P[m])
+        if not SMALL_SIDE[0] <= size[0] <= SMALL_SIDE[1] or size[1] < SMALL_SHORT or size[0] > SMALL_ASPECT * size[1]:
+            continue
+        if near_big[uv[m, 1], uv[m, 0]].any():
+            continue
+        o = _make_object(s, P[m], h[m], uv[m], size, ang, table, arm_reach, bases)
+        if not o.reachable or _contrast(s, o) < SMALL_CONTRAST:  # (out of reach: near the bases, the table's edges)
+            continue
+        o.small = True
+        out.append(o)
+    return out
+
+
+def _contrast(s, o) -> float:
+    """Lab distance between an object's pixels and the table ring around them."""
+    if o.hull is None or len(o.hull) < 3:
+        return 0.0
+    m = np.zeros(s.color.shape[:2], np.uint8)
+    cv2.fillPoly(m, [np.asarray(o.hull, np.int32).reshape(-1, 1, 2)], 1)
+    ring = cv2.dilate(m, np.ones((21, 21), np.uint8)) - cv2.dilate(m, np.ones((7, 7), np.uint8))
+    if m.sum() < 5 or ring.sum() < 20:
+        return 0.0
+    lab = cv2.cvtColor(s.color, cv2.COLOR_BGR2LAB).astype(np.float32)
+    return float(np.linalg.norm(lab[m > 0].mean(0) - lab[ring > 0].mean(0)))
+
+
+BUMP_MAX_H = 0.05  # m; only objects lower than this can be dropped as depth bumps
+BUMP_CONTRAST = 8.0  # LAB distance from the table around it below which a low object is a depth bump (measured
+# on the rig 2026-12-09: bumps 0.3-4.4, real objects 34-90, the robot's base parts 13 and more; a black object on
+# the black table could read low too - it would be missed)
+
+
+def _depth_bump(s: Snapshot, o) -> bool:
+    """A low object that looks exactly like the table around it (see BUMP_*)."""
+    if o.height >= BUMP_MAX_H or o.hull is None or len(o.hull) < 3:
+        return False
+    m = np.zeros(s.color.shape[:2], np.uint8)
+    cv2.fillPoly(m, [np.asarray(o.hull, np.int32).reshape(-1, 1, 2)], 1)
+    ring = cv2.dilate(m, np.ones((25, 25), np.uint8)) - cv2.dilate(m, np.ones((9, 9), np.uint8))
+    if m.sum() < 20 or ring.sum() < 20:
+        return False
+    lab = cv2.cvtColor(s.color, cv2.COLOR_BGR2LAB).astype(np.float32)
+    return float(np.linalg.norm(lab[m > 0].mean(0) - lab[ring > 0].mean(0))) < BUMP_CONTRAST
+
+
+def parse(s: Snapshot, arm_reach=REACH, only_reachable=True, max_h=None, bases=None, extra_tips=(), small=False):
     """-> (objects, place cells, table z). Deterministic (RANSAC seeded): same snapshot, same ids.
     Two arms: `bases` = the xy of every arm base in this frame (reachable / cells: within arm_reach of
     any of them; `reach` stays the distance from this frame's base), `extra_tips` = the other arms'
-    fingertip poses (4x4, this frame), masked like s.T_base_tip."""
+    fingertip poses (4x4, this frame), masked like s.T_base_tip. small: also small parts (_small_parts: ~1.5-4 cm,
+    7-30 mm tall, e.g. a 20 x 20 x 10 mm nut) - off by default (they add ids to every scene with low things)."""
     bases = [(0.0, 0.0)] if bases is None else [tuple(b) for b in bases]
     o3d.utility.random.seed(0)
     P, h, uv, table = _base_points(s)
@@ -644,14 +730,15 @@ def parse(s: Snapshot, arm_reach=REACH, only_reachable=True, max_h=None, bases=N
     # (an arm, a gripper hanging over an object) and is cut back to OBJ_MAX_H, while one ending below
     # it (a stack) is kept whole; then cut at the first height gap (fingertips just above an object).
     max_h = STACK_MAX_H if max_h is None else max_h
-    sel = (h > OBJ_MIN_H) & (h < max_h) & (np.min([np.hypot(P[:, 0] - b[0], P[:, 1] - b[1]) for b in bases], 0) < 0.75)
+    keep = np.min([np.hypot(P[:, 0] - b[0], P[:, 1] - b[1]) for b in bases], 0) < 0.75
     for tip in ([s.T_base_tip] if s.T_base_tip is not None else []) + list(extra_tips):
         # the grippers: a cylinder about the tool axis from just below the tips up
         a = -tip[:3, 2]  # tool z points down at the table; a points up the gripper
         d = P - tip[:3, 3]
         along = d @ a
         radial = np.linalg.norm(d - along[:, None] * a, axis=1)
-        sel &= ~((along > -GRIPPER_BELOW) & (radial < GRIPPER_RADIUS))
+        keep &= ~((along > -GRIPPER_BELOW) & (radial < GRIPPER_RADIUS))
+    sel = keep & (h > OBJ_MIN_H) & (h < max_h)
     Po, ho, uvo = P[sel], h[sel], uv[sel]
     objects = []
     if len(Po):
@@ -708,6 +795,13 @@ def parse(s: Snapshot, arm_reach=REACH, only_reachable=True, max_h=None, bases=N
         return o.size[0] < FRAG_SIZE and any(
             np.linalg.norm(o.xy - b.xy) - (b.size[0] + o.size[0]) / 2 < FRAG_GAP for b in big if b is not o)
     objects = [o for o in objects if o.on is not None or o.layers > 1 or not hugs(o)]
+    # Depth bumps: a low "object" with the table's own colour is the D435i's depth noise (the far side of
+    # the table bulges 2-4 cm here and there), not a thing: the survey went to look at them and found nothing.
+    # (only within reach: what is out of reach is never planned with or surveyed, and the ids stay put)
+    objects = [o for o in objects if o.on is not None or o.layers > 1 or not o.reachable or not _depth_bump(s, o)]
+    small = _small_parts(s, P, h, uv, keep, table, objects, Po[ho < OBJ_MAX_H] if len(Po) else np.zeros((0, 3)),
+                         arm_reach, bases) if small else []
+    objects += small
     objects += _flat_objects(s, P, h, uv, table, objects, arm_reach, bases)
     objects = [o for o in objects if o.reachable] if only_reachable else objects
     # left to right in the image; a stack's layers bottom first, one after another
@@ -723,6 +817,9 @@ def parse(s: Snapshot, arm_reach=REACH, only_reachable=True, max_h=None, bases=N
     if len(Pt):
         low = ho < OBJ_MAX_H  # cells: what is near the table blocks them, not arm parts hanging higher
         obj_pts = Po[low, :2] if len(Po) else np.zeros((0, 2))
+        for o in small:  # (their points are below the main band)
+            obj_pts = np.vstack([obj_pts, o.xy[None, :] + np.array([[dx, dy] for dx in (-0.01, 0, 0.01)
+                                                                    for dy in (-0.01, 0, 0.01)])])
         gx = np.arange(np.floor(Pt[:, 0].min() / CELL) * CELL, Pt[:, 0].max(), CELL)
         gy = np.arange(np.floor(Pt[:, 1].min() / CELL) * CELL, Pt[:, 1].max(), CELL)
         Tinv = np.linalg.inv(s.T_base_high)

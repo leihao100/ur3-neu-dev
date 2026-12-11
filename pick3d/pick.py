@@ -35,7 +35,7 @@ from rtde_receive import RTDEReceiveInterface
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bimanual.config import DEFAULT_RUN_CONFIG  # noqa: E402
 from bimanual.gripper import DHGripper  # noqa: E402
-from pick3d import arm_home, fusion, guard, motion, rs_util, rsi, ur3_ik, ur3_reach  # noqa: E402
+from pick3d import arm_home, fine_grasp, fine_place, fusion, guard, insert, motion, rs_util, rsi, ur3_ik, ur3_reach  # noqa: E402
 
 GRIP_STATE_CAUGHT = 2
 # Flange -> fingertip (m / rotvec), measured at 500 permille (~72 mm). The AG-105-145 linkage
@@ -78,17 +78,25 @@ LOOK_TIP_CLEAR = 0.04  # m; min fingertip height above the clicked object top at
 TIP_FILTER_MARGIN = 0.005  # m; scan points above (fingertip z - this) are the gripper, dropped
 MIN_OBJ_PTS = 150  # a cluster needs this many points (2 mm voxels) to count as an object
 MIN_OBJ_HEIGHT = 0.01  # m; ...and to rise this far above the table
+SMALL_OBJ_PTS, SMALL_OBJ_HEIGHT = 40, 0.006  # the same for a small part (find_object(small=True))
 PICK_MERGED = 0.10  # m; a target cluster wider than this is several objects merged...
 PICK_CROP = 0.055  # m; ...and is cropped to this radius around the clicked object
 PICK_FACE_TRY = 0.06  # m; a cluster wider than this is checked for several top faces (two cubes touching: 9.6 cm)
 FACE_BAND = 0.006  # m; points this close in height to the top at the click belong to that top face
 PICK_SNAP = 0.06  # m; the scanned cluster centroid must be this close to the clicked point
+OBJ_MIN_EXPECT = 0.01  # m; a pick point's height below this is not a top-camera height (none given)
+PICK_HEIGHT_TIE = 0.008  # m; of those, heights within this of the best fit count as equal (the nearest wins)
+PICK_HEIGHT_MATCH = 0.025  # m; with the top camera's height of the object: candidates whose top is this close
+# to it come first, and with none the scan stops (2026-12-09: the top camera ~6 cm off, a 1.7 cm speck 3 mm
+# nearer the point than the 7.9 cm cylinder was taken as the base - the object went down next to it)
 JAW_OPEN = 0.145  # m; finger gap at OPEN_POSITION 1000 (full stroke)
 PRE_OPEN_MARGIN = 0.025  # m; jaw pre-set to object width + this before a grasp / after a release:
 #                         the fingers then close ~12 mm each instead of ~40 mm from fully open
 LINE_SIDE_MARGIN = 0.010  # m; kept between an open finger and the object while sliding in sideways
 LINE_LIFT = 0.04  # m; --path line: vertical lift off the table / release before the straight leg
 CARRY_SAMPLES = 8  # Bezier samples of the carry / retreat curves (streamed, so more samples cost nothing)
+ROUND_FILL, ROUND_ASPECT = 0.88, 1.12  # a top face is round below this share of its rectangle (disc 0.785,
+# square 1.0) and with its sides this close to each other
 JAW_HELD_MIN = 0.55  # a caught object holds the jaw at >= this fraction of its measured width (real grasps:
 # 0.77-0.81, the reading is ~11 mm under the width; a cube caught by a corner: 0.29, run of 2026-11-16 18:29)
 RELEASE_CLEAR = 0.01  # m; after a release the fingertips rise this far above the object's top before moving sideways
@@ -164,16 +172,25 @@ class WristDepth:
         for _ in range(30):  # auto-exposure settle; the first frame after a restart can take > 5 s
             rs_util.wait_frames(self.pipe, 10000)
 
-    def points_cam(self, near=0.07, far=0.5):
-        """Point cloud (N,3) + colors (N,3) in the camera frame, a few frames temporally filtered.
+    def points_cam(self, near=0.07, far=0.5, frames=5, on_frame=None):
+        """Point cloud (N,3) + colors (N,3) in the camera frame, `frames` frames temporally filtered.
 
         A fresh temporal filter per call: one shared across scan views blends (and hole-fills) the
-        new view with the previous view's depth. The first frame is dropped: it can predate the stop."""
-        rs_util.wait_frames(self.pipe)
+        new view with the previous view's depth. The first frame is dropped: it can predate the stop.
+        frames=1: the next single frame, nothing dropped (a shot while moving: fine_grasp.DescentLook);
+        on_frame(t) is called the moment the (last) frame arrives, t its exposure in host time (None: unknown)."""
+        if frames > 1:
+            rs_util.wait_frames(self.pipe)
         temporal = rs.temporal_filter()
-        for _ in range(5):
-            frames = self.align.process(rs_util.wait_frames(self.pipe))
-            depth = temporal.process(frames.get_depth_frame())
+        for _ in range(frames):
+            fs = rs_util.wait_frames(self.pipe)
+            if on_frame is not None and _ + 1 == frames:
+                d = fs.get_depth_frame()  # librealsense global time = the host clock (time.time()), in ms
+                on_frame(d.get_timestamp() / 1000.0
+                         if d.get_frame_timestamp_domain() == rs.timestamp_domain.global_time else None)
+            fs = self.align.process(fs)
+            depth = fs.get_depth_frame() if frames == 1 else temporal.process(fs.get_depth_frame())
+        frames = fs
         color = np.asanyarray(frames.get_color_frame().get_data())
         z = np.asanyarray(depth.get_data()).astype(np.float64) * self.scale
         m = (z > near) & (z < far)
@@ -519,12 +536,15 @@ def _clicked_face(P, h, click, colors=None):
     return scene_high._rect_mask(P[:, :2], rect, 0.004) & (h <= H + FACE_BAND)
 
 
-def find_object(pcd, near_xy=None):
+def find_object(pcd, near_xy=None, expect_h=None, small=False):
     """Table plane + clusters above it -> (target cluster, table z, plane).
 
     Target: with `near_xy` (the clicked object) the cluster that has a point nearest the click - so
     it still works when the object touches a neighbour and both form one cluster - cropped to
-    PICK_CROP around the clicked object if the cluster is wider than one object; else the largest."""
+    PICK_CROP around the clicked object if the cluster is wider than one object; else the largest.
+    expect_h: the top camera's height of it above the table - of the candidates within PICK_SNAP whose top
+    is within PICK_HEIGHT_MATCH of it, the best height fit (the nearest of those within PICK_HEIGHT_TIE of
+    it); RuntimeError if none is."""
     plane, inliers = pcd.segment_plane(distance_threshold=0.004, ransac_n=3, num_iterations=2000)
     a, b, c, d = plane
     if c < 0:
@@ -533,13 +553,16 @@ def find_object(pcd, near_xy=None):
         raise RuntimeError(f"dominant plane is not horizontal (normal {a:.2f},{b:.2f},{c:.2f})")
     pts = np.asarray(pcd.points)
     height = (pts @ np.array([a, b, c]) + d) / np.linalg.norm([a, b, c])
-    above = pcd.select_by_index(np.where(height > 0.006)[0])
-    labels = np.array(above.cluster_dbscan(eps=0.008, min_points=40))
+    # small: a part ~1 cm tall (insert.SMALL_H): lower floors (the D405 at ~25 cm reads the table to ~1 mm)
+    h_min, min_pts, min_h, min_cl = (0.004, SMALL_OBJ_PTS, SMALL_OBJ_HEIGHT, 15) if small else (
+        0.006, MIN_OBJ_PTS, MIN_OBJ_HEIGHT, 40)
+    above = pcd.select_by_index(np.where(height > h_min)[0])
+    labels = np.array(above.cluster_dbscan(eps=0.008, min_points=min_cl))
     if labels.size == 0 or labels.max() < 0:
         raise RuntimeError("no object above the table")
-    P_above, h_above = np.asarray(above.points), height[height > 0.006]
+    P_above, h_above = np.asarray(above.points), height[height > h_min]
     ids = [k for k in np.unique(labels[labels >= 0])  # real objects: enough points and some height
-           if np.sum(labels == k) >= MIN_OBJ_PTS and h_above[labels == k].max() >= MIN_OBJ_HEIGHT]
+           if np.sum(labels == k) >= min_pts and h_above[labels == k].max() >= min_h]
     print(f"{len(ids)} objects in the scan ({len(np.unique(labels[labels >= 0])) - len(ids)} specks ignored)")
     if not ids:
         raise RuntimeError("no object above the table")
@@ -558,6 +581,23 @@ def find_object(pcd, near_xy=None):
         if gap[j] > PICK_SNAP:
             raise RuntimeError(f"no scanned object within {PICK_SNAP * 1000:.0f} mm of the clicked point "
                                "(candidates above; do the D435i click and the wrist scan disagree?)")
+        if expect_h is not None:
+            tops = np.array([h_above[labels == k].max() for k in ids])
+            ok = [i for i in order if gap[i] <= PICK_SNAP and abs(tops[i] - expect_h) <= PICK_HEIGHT_MATCH]
+            if ok:  # the height that fits best, of those about as good the nearest (a clicked cube next to a
+                #     taller one is still the cube; a speck in front of the real base is not taken for it)
+                best = min(abs(tops[i] - expect_h) for i in ok)
+                ok = [i for i in ok if abs(tops[i] - expect_h) <= best + PICK_HEIGHT_TIE]
+            if not ok:
+                raise RuntimeError(
+                    f"no scanned object within {PICK_SNAP * 1000:.0f} mm of the point is {expect_h * 100:.1f} cm tall "
+                    f"as the top camera saw it (candidates above) - is the top camera off? "
+                    "(scripts/ur3_real.sh calib); nothing was done with it")
+            if ok[0] != j:
+                print(f"  the nearest candidate is {tops[j] * 1000:.0f} mm tall, the top camera saw "
+                      f"{expect_h * 1000:.0f} mm: taking the one {tops[ok[0]] * 1000:.0f} mm tall, "
+                      f"{gap[ok[0]] * 1000:.0f} mm from the point")
+            j = int(ok[0])
         idx = np.where(labels == ids[j])[0]
         xy = P_above[idx, :2]
         span = float(np.ptp(xy, axis=0).max())
@@ -612,8 +652,9 @@ def fit_top_face(obj, plane):
     ext = [float(np.subtract(*np.percentile(uv @ q, [99, 1]))) for q in ax]  # robust to edge specks
     c3 = o + cx * e1 + cy * e2
     to_xy = lambda q: (q[0] * e1 + q[1] * e2)[:2] / np.linalg.norm((q[0] * e1 + q[1] * e2)[:2])
+    fill = float(cv2.contourArea(cv2.convexHull(uv.astype(np.float32))) / max(rw * rh, 1e-9))  # disc: pi/4
     return dict(center=c3, axes=np.column_stack([to_xy(ax[0]), to_xy(ax[1])]), size=ext,
-                height=float(np.median(ht)), rms=float(np.std(ht)), n=len(top))
+                height=float(np.median(ht)), rms=float(np.std(ht)), n=len(top), fill=fill)
 
 
 def symmetric_grasp(T_grasp, width, R_ref, width_alt=None):
@@ -678,6 +719,70 @@ def unwound_grasp(T_grasp, width, R_ref, width_alt, q_ref, home_q, place_xy=None
         f"deg in place first (the same grasp for a symmetric jaw), ending {np.degrees(worst(a)):.0f} deg from it")
 
 
+INSERT_RELOOK = 0.02  # m; --insert: a block found this far from the look point is scanned again, centred on it
+BASE_SHIFT_MIN, BASE_SHIFT_MAX = 0.02, 0.10  # m; a base found this far from the photo's position: the picks are
+#   looked for shifted by the same (less: the photo's usual few mm, the scans find them; more: a wrong match)
+INSERT_ALIGN_DEG = 2.0  # --insert: a scan whose wrist yaw differs more from the grasp / place yaw is taken again at it
+
+
+def yaw_between(Ra, Rb):
+    """deg of turn about the vertical between two gripper-vertical orientations."""
+    return float(np.degrees(np.linalg.norm(cv2.Rodrigues(Ra.T @ Rb)[0])))
+
+
+def scan_at_yaw(mover, rtde_r, cam, T_tcp_cam, z_offset, xy_offset, fusion, point, R):
+    """--insert: look at point (x, y, z) with the gripper turned to R (the camera's error is fixed in the gripper's
+    frame: a nut and a pocket seen at the yaws they are grasped / placed at carry the same error, which cancels).
+    -> (cloud, look pose, the look's gripper orientation - R, or R turned by 90/180 deg when R is out of reach)."""
+    now = rtde_r.getActualTCPPose()
+    pose = T_to_pose(np.block([[R, np.asarray(now[:3], float)[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]]))
+    look = look_pose_for(np.asarray(point, float), T_tcp_cam, pose)
+    go_to_look(mover, rtde_r, look)
+    pcd, look = scan(mover, rtde_r, cam, T_tcp_cam, z_offset, xy_offset=xy_offset, fuse=fusion, focus_xy=point[:2])
+    return pcd, look, pose_to_T(look)[:3, :3]
+
+
+class _Checked(Exception):
+    """--insert: the check view's scan was read by insert_check (no placed-object measurement)."""
+
+
+def insert_check(P, pk, top_z, part_h, R_place, arm):
+    """--insert: after the release, one wrist scan: in the pocket or not, and the part against the pocket
+    (learned into insert_<arm>.json). -> the receipt's check fields."""
+    depth = None if pk.get("floor") is None else float(top_z - pk["floor"])
+    c = insert.inserted_check(P, pk, top_z, part_h, depth)
+    out = {"ok": bool(c["ok"]), "inserted": bool(c["ok"]), "top_above_block": c.get("top"),
+           "expected": c.get("expected"), "why": c.get("why", "")}
+    at = insert.part_above(P, pk, top_z)
+    if at is not None:  # it stands out of the block: where, against the pocket (both in this one scan)
+        d = at - pk["xy"]
+        d_tcp = R_place[:2, :2].T @ d
+        new = insert.learn(arm, d_tcp, c["ok"]) if np.linalg.norm(d) < 0.03 else None
+        out.update(part_xy=at.tolist(), miss=d.tolist(), miss_tcp=d_tcp.tolist())
+        print(f"[insert] the part stands out of the block {np.linalg.norm(d) * 1000:.1f} mm from the pocket's centre "
+              f"(gripper x {d_tcp[0] * 1000:+.1f}, y {d_tcp[1] * 1000:+.1f} mm)"
+              + (f"; place offset now ({new[0] * 1000:+.1f}, {new[1] * 1000:+.1f}) mm" if new is not None else
+                 "; too far to be a place error: not learned"))
+    if c["ok"]:
+        print(f"[insert] IN THE POCKET: its top {c['top'] * 1000:.1f} mm above the block (inserted: "
+              f"{c['expected'] * 1000:.1f} mm)")
+    else:
+        print(f"[insert] NOT INSERTED: {c.get('why')}"
+              + (f" (its top {c['top'] * 1000:.1f} mm above the block, inserted: {c['expected'] * 1000:.1f} mm)"
+                 if c.get("top") is not None else ""))
+    return out
+
+
+def grasp_clearance(obj, table_z, clearance):
+    """The fingertips' height above the table for this object: a small part (lower than insert.SMALL_H) is
+    held by its lower part, insert.SMALL_CLEARANCE above the table (else the jaw would close over it)."""
+    h = float(np.percentile(np.asarray(obj.points)[:, 2], 98) - table_z)
+    if h < insert.SMALL_H and clearance > insert.SMALL_CLEARANCE:
+        print(f"small part ({h * 1000:.0f} mm tall): fingertips {insert.SMALL_CLEARANCE * 1000:.0f} mm above the table")
+        return insert.SMALL_CLEARANCE
+    return clearance
+
+
 def plan_grasp(obj, table_z, current_R, depth, clearance, tilt_deg=0.0, plane=None, info=None, scene=None):
     """info (a dict, optional) receives the footprint: "width_alt" = the side not closed across (None when the
     jaw cannot close across it: too wide, or something stands where a finger would come down).
@@ -731,7 +836,12 @@ def plan_grasp(obj, table_z, current_R, depth, clearance, tilt_deg=0.0, plane=No
         print(f"WARNING: {in_the_way[k_best]} scan points where a finger comes down (a neighbour touching the object?)")
     minor = np.array([*eigvecs[:, k_best], 0.0])  # the chosen closing direction
     width, length = ext[k_best], ext[1 - k_best]
-    if info is not None:  # the other side is an equivalent grasp only if a jaw fits there too
+    if info is not None:
+        # a round top face (an upright cylinder): as long as wide and filling its rectangle like a disc
+        info["round"] = bool(top is not None and top["fill"] < ROUND_FILL and ext[1] <= ROUND_ASPECT * ext[0])
+        if info["round"]:
+            print(f"round top face (fills {top['fill']:.2f} of its rectangle): an upright cylinder")
+        # the other side is an equivalent grasp only if a jaw fits there too
         info["width_alt"] = float(length) if (1 - k_best) in free and len(axes) > 1 else None
         info["in_the_way"] = in_the_way[k_best]
     if k_best == 1:
@@ -785,13 +895,16 @@ def show(pcd, obj, T_grasp, path=None):
 
 def place_object(mover, gripper, T_grasp, T_pre, table_z, place, look, straight=False, R_place=None,
                  known_height=False, look_orient=False, retreat=True, line=False, release_to=OPEN_POSITION,
-                 bottom_z=None, clear=0.0):
+                 bottom_z=None, clear=0.0, fine=None):
     """Carry the held object to `place` (x, y, height of the target surface above the table) and
     release, then go to `look`. R_place: gripper orientation at release (default: as grasped);
     known_height: the surface height is from wrist scans (e.g. a stack), not the D435i.
     look_orient: arrive at `look` in its own orientation (next object's look pose), not the release one.
     retreat: go to `look` after the release (False: stay; the caller continues from the release pose).
     bottom_z: where the held object's bottom was at the grasp (default table_z: it stood on the table).
+    fine: --fine-place, fine(T_hover, surface_z) -> pick3d.fine_place.measure() result: the gripper stops
+    FINE_HOVER above the release pose, the top camera measures the held object against the target, the
+    gripper moves by the offset (FINE_ROUNDS looks at most) and comes straight down.
     Returns the release pose. Raises if a move fails."""
     if place[2] < TABLE_SNAP:
         # on the table: the wrist-scanned table height; on something flat lying on it (a plate, a mat: the top
@@ -811,14 +924,51 @@ def place_object(mover, gripper, T_grasp, T_pre, table_z, place, look, straight=
     T_lift, T_above = T_pre.copy(), T_place.copy()
     T_lift[2, 3] = T_above[2, 3] = transit_z
     # Lift, transit and set-down as one blended path; only the place pose is reached at rest.
+    T_to = T_place.copy()
+    if fine is not None:  # stop above the target first
+        T_to[2, 3] += fine_place.FINE_HOVER
     if straight:
         carry = [mover.travel(T_to_pose(T_pre)), mover.travel(T_to_pose(T_lift)), mover.travel(T_to_pose(T_above))]
-        carry += descend_wps(mover, T_place)
+        carry += descend_wps(mover, T_to)
     else:
-        carry = carry_line_wps(mover, T_grasp, T_place) if line else carry_wps(mover, T_grasp, T_place)
+        carry = carry_line_wps(mover, T_grasp, T_to) if line else carry_wps(mover, T_grasp, T_to)
     print(f"placing at {np.round(T_place[:3, 3], 3).tolist()} (surface z {surface_z:.3f})")
-    if not mover.go(carry, "carry + set down"):
+    if not mover.go(carry, "carry + set down" if fine is None else "carry to above the target"):
         raise RuntimeError("moveL to the place spot failed; still holding the object")
+    if fine is not None:
+        for look_no in range(fine_place.FINE_ROUNDS):
+            m = fine(T_to, surface_z)
+            if not m.get("ok"):
+                print(f"[fine] no measurement ({m.get('why')}): placing as planned")
+                break
+            d = np.array(m["offset"])
+            size = float(np.linalg.norm(d))
+            al = m.get("align")
+            print(f"[fine] look {look_no + 1}: the held object is {size * 1000:.1f} mm from the target's centre "
+                  f"({d[0] * 1000:+.1f}, {d[1] * 1000:+.1f}; {m['how']})"
+                  + (f"; photo moved {np.hypot(al[0], al[1]) * 1000:.0f} mm / {al[2] * 1000:+.0f} mm onto the wrist's frame"
+                     if al else "; photo not aligned to the wrist's frame"))
+            if look_no > 0 and size > max(fine_place.FINE_CONSISTENT * first, fine_place.FINE_CONSISTENT_MIN):
+                # moved by the first reading, the second should be ~0: they disagree
+                print(f"[fine] after moving {first * 1000:.1f} mm the object is still {size * 1000:.1f} mm off: the "
+                      "readings do not follow the move, not believed - placing as planned")
+                T_to[:2, 3], T_place[:2, 3] = planned[0], planned[1]
+                if not mover.go([mover.approach(T_to_pose(T_to))], "back above the planned spot"):
+                    raise RuntimeError("fine correction move failed; still holding the object")
+                break
+            if look_no == 0:
+                first, planned = size, (T_to[:2, 3].copy(), T_place[:2, 3].copy())
+            if size > fine_place.FINE_MAX:
+                print(f"[fine] more than {fine_place.FINE_MAX * 1000:.0f} mm: not believed, placing as planned")
+                break
+            if size < fine_place.FINE_TOL:
+                break
+            T_to[:2, 3] -= fine_place.FINE_GAIN * d
+            T_place[:2, 3] -= fine_place.FINE_GAIN * d
+            if not mover.go([mover.approach(T_to_pose(T_to))], "fine correction"):
+                raise RuntimeError("fine correction move failed; still holding the object")
+        if not mover.go([mover.approach(T_to_pose(T_place))], "set down"):
+            raise RuntimeError("set-down failed; still holding the object")
     _, t_open = grip_command(gripper, lambda: gripper.move_to(release_to))
     print(f"released (jaw to {release_to} permille in {t_open:.2f} s)")
     back = ([mover.travel(T_to_pose(T_above)), mover.travel(keep_orientation(look, T_above))] if straight
@@ -860,6 +1010,73 @@ def teach_offset(rtde_c, rtde_r, mover, T_grasp, top_z, arm, xy_offset, z_offset
     with open(xy_offset_file(arm), "w") as f:
         json.dump({"dx": new[0], "dy": new[1], "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=2)
     print(f"saved xy offset ({new[0] * 1000:+.1f}, {new[1] * 1000:+.1f}) mm to {xy_offset_file(arm)}")
+
+
+def top_snapshot(arm):
+    """--fine-place: one photo of the top camera (colour + depth) in this arm's base frame."""
+    from pick3d import scene_high
+    return scene_high.capture(arm, frames=10)
+
+
+def grasp_half(pl, ci):
+    """--fine-grasp: the object's planned half sizes along TCP x, y."""
+    along, across = pl["width"] / 2, (pl.get("width_alt") or FINE_GRASP_LONG) / 2
+    return (along, across) if ci == 0 else (across, along)
+
+
+def descent_look(args, mover, rtde_r, cam, T_tcp_cam, pl, ci):
+    """--fine-grasp: watch the coming descent onto pl's grasp pose (fine_grasp.DescentLook), or None."""
+    if not args.fine_grasp or args.fine_grasp_at_rest or args.calib_pinch or args.dry_run or args.insert:
+        return None
+    e, known = fine_grasp.camera_error(args.arm, ci)  # (an axis not known: only gross offsets, fine_grasp.COARSE)
+    size = [pl["width"], pl.get("width_alt")]  # (along the closing axis, across it), as scanned
+    look = fine_grasp.DescentLook(cam, T_tcp_cam, rtde_r, mover, pl["T_grasp"], grasp_half(pl, ci),
+                                  float(pl["top_z"] - pl["T_grasp"][2, 3]), e, known,
+                                  size=size if ci == 0 else size[::-1])
+    mover.watch = look.start()
+    return look
+
+
+def end_look(mover, look):
+    mover.watch = None
+    return look.close() if look is not None else None
+
+
+FINE_GRASP_LONG = 0.10  # m; --fine-grasp: the side not closed across when it is not known (too long to grasp)
+
+
+def calibrate_pinch(mover, rtde_r, gripper, cam, T_tcp_cam, half, depth, arm):
+    """--calib-pinch: the jaw fully open around an object that does not move, the wrist turned to each of
+    fine_grasp.CALIB_TURNS: the top-face centres fit the wrist camera's error in the TCP frame (see
+    pick3d/fine_grasp.py), saved to pinch_<arm>.json. The wrist ends where it started."""
+    grip_command(gripper, gripper.open_jaw)
+    big = (max(half) + 0.01, max(half) + 0.01)  # the turned object: its sides fall on either tool axis
+    measured, rotations, turned = [], [], 0.0
+    for turn in fine_grasp.CALIB_TURNS:
+        if not mover.turn_wrist(np.radians(turn) - turned, label=f"calibration view at {turn:+.0f} deg"):
+            print(f"[calib] wrist turn to {turn:+.0f} deg refused: view skipped")
+            continue
+        turned = np.radians(turn)
+        time.sleep(SCAN_SETTLE_S)
+        f = fine_grasp.top_centre(fine_grasp.tcp_points(cam, T_tcp_cam), big, depth)
+        if f is None:
+            print(f"[calib] {turn:+.0f} deg: too few points on the top face")
+            continue
+        T = pose_to_T(rtde_r.getActualTCPPose())
+        measured.append((T @ np.r_[f["xy"], f["top"], 1.0])[:2])
+        rotations.append(T[:2, :2])
+        print(f"[calib] {turn:+.0f} deg: top face centre at tool ({f['xy'][0] * 1000:+.1f}, {f['xy'][1] * 1000:+.1f}) "
+              f"mm, base {np.round(measured[-1], 4).tolist()} ({f['n']} pts)")
+    mover.turn_wrist(-turned, label="wrist back")
+    if len(measured) < 2:
+        raise RuntimeError("pinch calibration: fewer than 2 views measured")
+    t, e, rms = fine_grasp.solve(np.array(measured), np.array(rotations))
+    print(f"[calib] wrist camera error in the TCP frame: x {e[0] * 1000:+.1f}, y {e[1] * 1000:+.1f} mm "
+          f"(fit rms {rms * 1000:.1f} mm over {len(measured)} views; object at {np.round(t, 4).tolist()})")
+    if np.linalg.norm(e) > fine_grasp.CALIB_MAX or rms > 0.003:
+        raise RuntimeError("pinch calibration not saved: error or fit residual too large")
+    fine_grasp.save(arm, e, rms, len(measured), {"object_xy": [float(t[0]), float(t[1])]})
+    print(f"[calib] saved {fine_grasp.pinch_file(arm)}")
 
 
 def z_offset_file(arm):
@@ -1055,6 +1272,25 @@ def main():
     ap.add_argument("--scan-settle", type=float, default=SCAN_SETTLE_S, help="wait after each scan stop, s")
     ap.add_argument("--smooth", type=float, default=0.15,
                     help="jerk-limiting smoothing window of streamed moves, s (smaller = snappier, harsher)")
+    ap.add_argument("--fine-grasp", action="store_true",
+                    help="wrist frames of the object between the fingers on the way down onto the grasp pose; the "
+                         "correction onto its centre is folded into the descent (pick3d/fine_grasp.py; the camera's "
+                         "error is learned from the grasps, or from --calib-pinch), then close")
+    ap.add_argument("--fine-grasp-at-rest", action="store_true",
+                    help="--fine-grasp with the shot taken at rest at the grasp pose instead of on the way down")
+    ap.add_argument("--calib-pinch", action="store_true",
+                    help="calibrate --fine-grasp on the (first) clicked object: at its grasp pose, jaw fully open, "
+                         "look at it with the wrist turned to 3 angles, save pinch_<arm>.json; nothing is grasped")
+    ap.add_argument("--fine-place", action="store_true",
+                    help="placing onto an object: stop 15 mm above it, let the top camera measure the held object "
+                         "against it (pick3d/fine_place.py), move by the offset and come straight down "
+                         "(+ ~2-3 s per look, at most 2 looks)")
+    ap.add_argument("--insert", action="store_true",
+                    help="the place target is a block with a square pocket: put the (small, square) object into it "
+                         "(pick3d/insert.py): the pocket from the wrist scan of the block, the object squared with it "
+                         "and released just above the chamfered mouth; a wrist look after the release tells whether "
+                         "it went in, and teaches the place offset (insert_<arm>.json)")
+    ap.add_argument("--pocket", type=float, default=None, help="--insert: the pocket's width (m), if known")
     ap.add_argument("--verify-place", action="store_true",
                     help="after the (last) release take one wrist depth shot of the placed object and write "
                          "where it really is to the receipt (\"verify\": measured grasp pose, x-y / height "
@@ -1134,6 +1370,9 @@ def main():
     ap.add_argument("--straight", action="store_true",
                     help="boxy paths: stop above the object, up-over-down carry, straight up on retreat")
     args = ap.parse_args()
+    if args.insert:  # the jaw-centred reading of the camera's error along the closing axis is part of the place
+        args.fine_grasp = True
+    args.fine_grasp = args.fine_grasp or args.fine_grasp_at_rest
     if args.straight:
         args.reach = "box"
     profile = motion.Profile().scaled(args.speed)
@@ -1236,6 +1475,8 @@ def main():
     cam = WristDepth(serial, os.path.join(os.path.dirname(os.path.abspath(__file__)), f"gripper_mask_{args.arm}.png"),
                      ww, wh)
     stack_h, stack_xy, stack_R = 0.0, None, None  # what is already stacked at the place spot
+    stack_box = None  # --fine-place: (size along stack_R's closing axis, size across it, own height, round)
+    ci = 1 if CLOSE_AXIS == "y" else 0  # the gripper-frame axis the jaw closes along
     multi = len(pick_pts) > 1
     receipt = {"status": "running", "base": None, "objects": [{} for _ in pick_pts],
                "xy_offset": [float(xy_offset[0]), float(xy_offset[1])]}
@@ -1244,13 +1485,22 @@ def main():
         # ---- Phase 0: placing onto an object (the clicked / chosen place is above the table): scan it
         # with the wrist camera too, so the first object lands on its real top-face centre, at its
         # measured height and squared up with it - the D435i alone is ~2-3 cm off, half a cube.
+        pk = None  # --insert: the pocket (pick3d/insert.py), from the base scan
+        if args.insert and (place is None or len(pick_pts) != 1 or args.place_offset is not None):
+            raise SystemExit("--insert needs --targets with one object and a place on the block")
+        if args.insert:  # the pocket and the part are measured on these scans, every time, at the place /
+            base_known = None  # grasp yaws (their camera errors cancel): no pose from an earlier run
+            known = [None] * len(pick_pts)
         if base_known is not None and place is not None:  # where an earlier run put / saw it
             stack_xy, stack_R = np.array(base_known["xy"], float), np.array(base_known["R"], float)
             stack_h = float(base_known["height"])
             receipt["base"] = {"xy": stack_xy.tolist(), "height": stack_h, "scanned": False}
+            if base_known.get("width"):
+                stack_box = (float(base_known["width"]), float(base_known.get("width_alt") or base_known["width"]),
+                             float(base_known.get("own_height") or stack_h), bool(base_known.get("round")))
             print(f"base object known from an earlier run: top face centre {np.round(stack_xy, 4).tolist()}, "
                   f"{stack_h * 100:.1f} cm tall (no scan)")
-        elif (place is not None and args.place_offset is None and place[2] >= TABLE_SNAP
+        elif (place is not None and args.place_offset is None and (place[2] >= TABLE_SNAP or args.insert)
                 and not args.no_base_scan):
             print("===== scanning the object to stack on =====")
             look_target = look_pose_for(place[[0, 1, 3]], T_tcp_cam, rtde_r.getActualTCPPose())
@@ -1259,16 +1509,86 @@ def main():
                                  fuse=args.fusion, focus_xy=place[:2])
             o3d.io.write_point_cloud(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                   "last_scan_base.ply"), pcd_b)
-            obj_b, table_b, plane_b = find_object(pcd_b, place[:2])
+            obj_b, table_b, plane_b = find_object(pcd_b, place[:2], expect_h=float(place[2]))
+            info_b = {}
             T_b, width_b, top_b = plan_grasp(obj_b, table_b, pose_to_T(look_b)[:3, :3], args.depth,
-                                             args.clearance, 0.0, plane=plane_b)
+                                             args.clearance, 0.0, plane=plane_b, info=info_b)
             stack_xy, stack_R, stack_h = T_b[:2, 3].copy(), T_b[:3, :3].copy(), float(top_b - table_b)
+            stack_box = (float(width_b), float(info_b.get("width_alt") or width_b), stack_h,
+                         bool(info_b.get("round")))
             receipt["base"] = {"xy": stack_xy.tolist(), "height": stack_h, "scanned": True, "R": stack_R.tolist(),
                                "T_grasp": T_b.tolist(), "width": float(width_b), "top_z": float(top_b),
-                               "table_z": float(table_b), "bottom_z": float(table_b)}
+                               "table_z": float(table_b), "bottom_z": float(table_b), "round": stack_box[3],
+                               "width_alt": info_b.get("width_alt")}
             print(f"base object: top face centre {np.round(stack_xy, 4).tolist()}, {stack_h * 100:.1f} cm tall "
                   f"(D435i said {np.round(place[:2], 3).tolist()}, {place[2] * 100:.1f} cm; "
                   f"{np.linalg.norm(stack_xy - place[:2]) * 1000:.0f} mm apart)")
+            if args.insert:
+                bt = insert.block_top(np.asarray(obj_b.points))
+                if bt is None:
+                    raise RuntimeError("the block's top surface was not found (pick3d/insert.py)")
+                top_b, block_xy = bt  # its own top (a part standing on it, from an earlier try, does not count)
+                if np.linalg.norm(block_xy - place[:2]) > INSERT_RELOOK:  # seen off to the side: partly out of view
+                    print(f"[insert] the block is {np.linalg.norm(block_xy - place[:2]) * 1000:.0f} mm from where it was "
+                          "looked for: once more, centred on it")
+                    pcd_b, look_b, _ = scan_at_yaw(mover, rtde_r, cam, T_tcp_cam, z_offset, xy_offset, args.fusion,
+                                                   [*block_xy, top_b], pose_to_T(look_b)[:3, :3])
+                    obj_b, table_b, plane_b = find_object(pcd_b, block_xy, expect_h=float(top_b - table_b))
+                    bt = insert.block_top(np.asarray(obj_b.points))
+                    if bt is None:
+                        raise RuntimeError("the block's top surface was not found (pick3d/insert.py)")
+                    top_b, block_xy = bt
+                stack_h = float(top_b - table_b)
+                pk = insert.pocket(np.asarray(obj_b.points), float(top_b), block_xy, args.pocket)
+                if pk is None:  # a part left in the mouth (an earlier try) hides it: as seen last, if the block is put
+                    pk = insert.recall_pocket(args.arm, block_xy, float(top_b))
+                    if pk is not None:
+                        print("pocket not seen (covered?): the block has not moved, its pocket as seen last time")
+                if pk is None:
+                    raise RuntimeError("no square pocket found in the block's top surface (pick3d/insert.py)")
+                R_look = pose_to_T(look_b)[:3, :3]
+                stack_R = insert.squared(R_look, pk["yaw"])
+                if pk["edges"] != "remembered" and yaw_between(R_look, stack_R) > INSERT_ALIGN_DEG:
+                    print(f"[insert] the pocket again, with the wrist turned {yaw_between(R_look, stack_R):.0f} deg to "
+                          "the yaw it is placed at")
+                    pcd_b, look_b, R_look = scan_at_yaw(mover, rtde_r, cam, T_tcp_cam, z_offset, xy_offset, args.fusion,
+                                                        [*pk["xy"], top_b], stack_R)
+                    o3d.io.write_point_cloud(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                          "last_scan_base.ply"), pcd_b)
+                    obj_b, table_b, plane_b = find_object(pcd_b, pk["xy"], expect_h=float(top_b - table_b))
+                    bt = insert.block_top(np.asarray(obj_b.points))
+                    pk2 = None if bt is None else insert.pocket(np.asarray(obj_b.points), bt[0], bt[1], args.pocket)
+                    if pk2 is None:
+                        raise RuntimeError("the pocket was not found again from the turned look")
+                    (top_b, block_xy), pk = bt, pk2
+                    stack_h = float(top_b - table_b)
+                    stack_R = insert.squared(R_look, pk["yaw"])
+                if pk["edges"] != "remembered":
+                    insert.remember_pocket(args.arm, pk, block_xy, float(top_b))
+                pk["R"] = stack_R
+                stack_xy = pk["xy"].copy()
+                stack_box = None  # (no top-camera fine place: the pocket is much finer than it)
+                receipt["base"].update(xy=stack_xy.tolist(), R=stack_R.tolist(), pocket={
+                    "xy": pk["xy"].tolist(), "yaw_deg": float(np.degrees(pk["yaw"])), "size": pk["size"].tolist(),
+                    "floor": pk["floor"], "top_z": float(top_b)})
+                print(f"pocket: centre {np.round(pk['xy'], 4).tolist()}, {pk['size'][0] * 1000:.1f} x "
+                      f"{pk['size'][1] * 1000:.1f} mm, yaw {np.degrees(pk['yaw']):.1f} deg"
+                      + (f", {(top_b - pk['floor']) * 1000:.1f} mm deep" if pk["floor"] is not None else "")
+                      + f" (edges from {pk['edges']} points)")
+
+        # The base was found by the wrist: the top camera's error there (its calibration drifts by cm) is taken
+        # off the objects' photo positions too, so their scans look in the right place (small parts above all).
+        if receipt.get("base") and receipt["base"].get("scanned") and place is not None:
+            d = np.asarray(receipt["base"]["xy"], float) - place[:2]
+            if pk is not None:
+                d = block_xy - place[:2]  # (the block's top-face centre: the photo's object centre)
+            if BASE_SHIFT_MIN < np.linalg.norm(d) < BASE_SHIFT_MAX:
+                for k, p_ in enumerate(pick_pts):
+                    if p_ is not None and known[k] is None:
+                        pick_pts[k] = p_.copy()
+                        pick_pts[k][:2] += d
+                print(f"the base is {np.linalg.norm(d) * 1000:.0f} mm from the top camera's position: the objects to "
+                      f"pick are looked for shifted by the same ({d[0] * 1000:+.0f}, {d[1] * 1000:+.0f} mm)")
 
         # ---- Phase 1: scan every object and plan its grasp, before anything is moved. Reverse click
         # order, so the arm ends next to the first object to pick.
@@ -1298,10 +1618,12 @@ def main():
                 T_look[2, 3] = top_z + 0.12
                 plans[k] = dict(T_grasp=T_grasp, T_pre=pre_grasp(T_grasp, top_z), width=width, top_z=top_z,
                                 table_z=table_z, bottom_z=bottom_z, look=T_to_pose(T_look), pcd=None, obj=None,
-                                jaw_width=min(width + 2 * jaw_margin, MAX_GRASP_WIDTH), pre_turn=pre_turn)
+                                jaw_width=min(width + 2 * jaw_margin, MAX_GRASP_WIDTH), pre_turn=pre_turn,
+                                width_alt=width_alt, round=bool(kn.get("round")))
                 receipt["objects"][k].update(xy=T_grasp[:2, 3].tolist(), width=width, height=top_z - bottom_z,
                                              scanned=False, T_grasp=T_grasp.tolist(), top_z=top_z,
-                                             bottom_z=bottom_z, table_z=table_z, width_alt=width_alt)
+                                             bottom_z=bottom_z, table_z=table_z, width_alt=width_alt,
+                                             round=bool(kn.get("round")))
                 print(f"object {k + 1}: known from an earlier run (no scan): width {width * 1000:.1f} mm, top "
                       f"{top_z:.3f} m, grasp at {np.round(T_grasp[:3, 3], 4)}, jaw margin {jaw_margin * 1000:.0f} mm")
                 continue
@@ -1316,12 +1638,17 @@ def main():
                                     f"last_scan_obj{k + 1}.ply" if multi else "last_scan.ply")
             o3d.io.write_point_cloud(scan_ply, pcd)  # before find_object, so a failed run can be inspected
             print(f"saved fused cloud {scan_ply}")
-            obj, table_z, plane = find_object(pcd, None if pick_pt is None else pick_pt[:2])
+            small = bool(args.insert or (pick_pt is not None and len(pick_pt) >= 3
+                                         and OBJ_MIN_EXPECT <= pick_pt[2] < insert.SMALL_H))
+            obj, table_z, plane = find_object(pcd, None if pick_pt is None else pick_pt[:2],
+                                              expect_h=None if pick_pt is None or len(pick_pt) < 3
+                                              or pick_pt[2] < OBJ_MIN_EXPECT else float(pick_pt[2]), small=small)
             with open(table_file(args.arm), "w") as f:
                 json.dump({"table_z": float(table_z), "table_z_raw": float(table_z - z_offset),
                            "z_offset": z_offset, "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
             info = {}
-            T_grasp, width, top_z = plan_grasp(obj, table_z, pose_to_T(look)[:3, :3], args.depth, args.clearance,
+            T_grasp, width, top_z = plan_grasp(obj, table_z, pose_to_T(look)[:3, :3], args.depth,
+                                               grasp_clearance(obj, table_z, args.clearance),
                                                args.tilt, plane=plane, info=info, scene=np.asarray(pcd.points))
             # the same jaw-symmetry choice as for known poses, so the wrist does not wind up grasp after grasp
             T_grasp, width_new, pre_turn, note = unwound_grasp(
@@ -1331,6 +1658,16 @@ def main():
                 info["width_alt"], width = width, width_new
             if note:
                 print(f"object {k + 1}: {note}")
+            if args.insert and yaw_between(pose_to_T(look)[:3, :3], T_grasp[:3, :3]) > INSERT_ALIGN_DEG:
+                print(f"[insert] the part again, with the wrist turned "
+                      f"{yaw_between(pose_to_T(look)[:3, :3], T_grasp[:3, :3]):.0f} deg to the yaw it is grasped at")
+                pcd, look, R_look = scan_at_yaw(mover, rtde_r, cam, T_tcp_cam, z_offset, xy_offset, args.fusion,
+                                                [*T_grasp[:2, 3], top_z], T_grasp[:3, :3])
+                obj, table_z, plane = find_object(pcd, T_grasp[:2, 3], small=True)
+                info = {}
+                T_grasp, width, top_z = plan_grasp(obj, table_z, R_look, args.depth,
+                                                   grasp_clearance(obj, table_z, args.clearance), args.tilt,
+                                                   plane=plane, info=info, scene=np.asarray(pcd.points))
             print(f"object: {len(obj.points)} pts, width {width * 1000:.1f} mm, "
                   f"top {top_z:.3f} m, table {table_z:.3f} m, grasp at {np.round(T_grasp[:3, 3], 4)}")
             if width > MAX_GRASP_WIDTH:
@@ -1344,11 +1681,12 @@ def main():
                       f"table (top camera layer {r * 1000:.0f} mm - {REST_MARGIN * 1000:.0f} mm)")
             plans[k] = dict(T_grasp=T_grasp, T_pre=pre_grasp(T_grasp, top_z), width=width, top_z=top_z,
                             table_z=table_z, bottom_z=bottom_z, look=look, pcd=pcd, obj=obj, jaw_width=width,
-                            pre_turn=pre_turn)
+                            pre_turn=pre_turn, width_alt=info.get("width_alt"),
+                            round=bool(info.get("round")))
             receipt["objects"][k].update(xy=T_grasp[:2, 3].tolist(), width=float(width),
                                          height=float(top_z - bottom_z), scanned=True, T_grasp=T_grasp.tolist(),
                                          top_z=float(top_z), bottom_z=float(bottom_z), table_z=float(table_z),
-                                         width_alt=info.get("width_alt"))
+                                         width_alt=info.get("width_alt"), round=bool(info.get("round")))
 
         if not args.no_home and any(k is None for k in known):  # scans moved the arm away from the start
             if not mover.go([mover.travel(home, stop=True)], "back to the start pose"):
@@ -1401,9 +1739,92 @@ def main():
                 if args.wrist_turn == "inplace" and not mover.turn_wrist(wrist_turn, label="align wrist to the grasp"):
                     raise RuntimeError("wrist turn failed")
                 gripper.move_to(jaw_for(pl["jaw_width"]))  # pre-close while the arm travels
-                if not mover.go(approach, "reach + grasp"):
+                pl["descent"] = descent_look(args, mover, rtde_r, cam, T_tcp_cam, pl, ci)
+                try:
+                    reached = mover.go(approach, "reach + grasp")
+                finally:
+                    end_look(mover, pl["descent"])
+                if not reached:
                     raise RuntimeError("moveL to the grasp pose failed")
             # (k > 0: the previous release already flowed into this grasp)
+            if (args.fine_grasp or args.calib_pinch) and not args.dry_run:
+                # the jaw is open at the grasp pose: the wrist camera sees the object between the fingers
+                half = grasp_half(pl, ci)
+                depth_now = float(top_z - T_grasp[2, 3])
+                if args.calib_pinch:
+                    calibrate_pinch(mover, rtde_r, gripper, cam, T_tcp_cam, half, depth_now, args.arm)
+                    mover.go([mover.travel(T_to_pose(T_pre))], "lift (calibration done)")
+                    receipt["status"] = "calibrated"
+                    return
+                e_tcp, known = fine_grasp.camera_error(args.arm, ci)
+                if not known.any():
+                    got = fine_grasp.samples_of(args.arm, ci)
+                    if len(got) < fine_grasp.SELF_MIN:
+                        print("[fine grasp] camera error not learned yet (needs "
+                              f"{fine_grasp.SELF_MIN} grasps, has {len(got)}): frames on the way down correct only gross offsets, measuring after closing")
+                    else:
+                        print(f"[fine grasp] camera error readings disagree ({len(got)} grasps, spread "
+                              f"{fine_grasp.spread(got) * 1000:.1f} mm > {fine_grasp.SELF_SPREAD_MAX * 1000:.0f} mm: "
+                              f"{[round(v * 1000, 1) for v in got]} mm): not correcting, measuring after closing")
+                looks, rounds = [], fine_grasp.GRASP_ROUNDS if known.any() and not args.insert else 0
+                # (--insert: the grasp stays where the nut was seen - its camera error cancels against the pocket's)
+                dl = pl.get("descent")
+                if dl is not None:  # frames on the way down (fine_grasp.DescentLook)
+                    looks.append(dl.summary())
+                    if dl.offset is not None:
+                        rounds = 0
+                        d = dl.offset
+                        print(f"[fine grasp] on the way down ({len(dl.readings)} frames, the last "
+                              f"{dl.readings[-1]['up_mm']:.0f} mm above): the object is {np.linalg.norm(d) * 1000:.1f} mm "
+                              f"from the pinch point (tool x {d[0] * 1000:+.1f}, y {d[1] * 1000:+.1f} mm"
+                              + ("" if known.all() else f", camera error not known on {int((~known).sum())} axis: "
+                                 f"only what is beyond {fine_grasp.COARSE * 1000:.0f} mm corrected") + ") - "
+                              + {"folded": "corrected during the descent",
+                                 "within tol": "close enough", "too far": f"more than {fine_grasp.GRASP_MAX * 1000:.0f}"
+                                 " mm: not believed, grasping as planned"}.get(dl.status, f"correcting at rest ({dl.why})"))
+                        shift = None
+                        if dl.status == "folded":
+                            shift = dl.shift_base
+                        elif dl.status == "at rest":
+                            T_now = pose_to_T(rtde_r.getActualTCPPose())
+                            T_now[:3, 3] += dl.shift_base
+                            if not mover.go([mover.approach(T_to_pose(T_now))], "fine grasp correction"):
+                                raise RuntimeError("fine grasp correction move failed")
+                            shift = dl.shift_base
+                        if shift is not None:
+                            T_grasp, T_pre = T_grasp.copy(), T_pre.copy()
+                            T_grasp[:3, 3] += shift
+                            T_pre[:3, 3] += shift
+                    else:
+                        print("[fine grasp] no agreeing frames on the way down: one shot here at rest")
+                for _ in range(rounds):
+                    m = fine_grasp.measure(cam, T_tcp_cam, half, depth_now, e_tcp, known)
+                    looks.append(m)
+                    if not m["ok"]:
+                        print(f"[fine grasp] no measurement ({m['why']}): grasping as planned")
+                        break
+                    d = np.array(m["offset"])
+                    print(f"[fine grasp] the object's top face is {np.linalg.norm(d) * 1000:.1f} mm from the pinch "
+                          f"point (tool x {d[0] * 1000:+.1f}, y {d[1] * 1000:+.1f} mm"
+                          + ("" if known.all() else ", across the closing axis not corrected")
+                          + f"; {m['points']} pts)")
+                    if np.linalg.norm(d) > fine_grasp.GRASP_MAX:
+                        print(f"[fine grasp] more than {fine_grasp.GRASP_MAX * 1000:.0f} mm: not believed, "
+                              "grasping as planned")
+                        break
+                    if np.linalg.norm(d) < fine_grasp.GRASP_TOL:
+                        break
+                    T_now = pose_to_T(rtde_r.getActualTCPPose())
+                    shift = T_now[:3, :3] @ np.array([d[0], d[1], 0.0])
+                    T_now[:3, 3] += shift
+                    if not mover.go([mover.approach(T_to_pose(T_now))], "fine grasp correction"):
+                        raise RuntimeError("fine grasp correction move failed")
+                    T_grasp = T_grasp.copy()
+                    T_grasp[:3, 3] += shift
+                    T_pre = T_pre.copy()
+                    T_pre[:3, 3] += shift
+                receipt["objects"][k]["fine_grasp"] = looks
+                receipt["objects"][k]["T_grasp"] = T_grasp.tolist()
             state, t_close = grip_command(gripper, gripper.close_jaw)
             print(("picked" if state == GRIP_STATE_CAUGHT else f"grip state {state}: probably missed")
                   + f" (jaw closed in {t_close:.2f} s)")
@@ -1413,6 +1834,45 @@ def main():
             except Exception:  # noqa: BLE001 - a missed serial read must not stop a grasp
                 pass
             held = receipt["objects"][k].get("jaw_width")
+            if (args.fine_grasp and state == GRIP_STATE_CAUGHT and held is not None and held >= JAW_HELD_MIN * width
+                    and not args.dry_run and (len(fine_grasp.samples_of(args.arm, ci)) < fine_grasp.SELF_KEEP
+                                              or args.insert)):  # --insert: this grasp's own reading is used
+                # the jaw has pushed the object to the pinch point along the closing axis. Opened again (the arm
+                # has not lifted: the object stays where it was pushed), the fingers are out of the shot (closed,
+                # they are outside the open-jaw pixel mask and read as part of the face): what the camera reads
+                # there along the closing axis is its own error (fine_grasp.camera_error). Then closed again.
+                grip_command(gripper, lambda: gripper.move_to(jaw_for(pl["jaw_width"])))
+                time.sleep(SCAN_SETTLE_S)
+                if args.receipt:  # the shot itself, to check what it saw
+                    try:
+                        z_c, rgb_c = cam.rgbd()
+                        stem = os.path.splitext(args.receipt)[0] + f"_centred{k + 1}"
+                        np.savez_compressed(stem + ".npz", depth=z_c.astype(np.float16))
+                        cv2.imwrite(stem + ".jpg", cv2.cvtColor(rgb_c, cv2.COLOR_RGB2BGR))
+                    except Exception as ex:  # noqa: BLE001 - a debugging aid must not stop a grasp
+                        print(f"[fine grasp] centred shot not saved: {ex}")
+                f = fine_grasp.top_centre(fine_grasp.tcp_points(cam, T_tcp_cam), half, depth_now)
+                if f is None:
+                    print("[fine grasp] centred: the object's top face not found: not recorded")
+                elif abs(float(f["size"][ci]) - width) > fine_grasp.SELF_SIZE_TOL:
+                    print(f"[fine grasp] centred: the face reads {f['size'][ci] * 1000:.1f} mm wide along the closing "
+                          f"axis, scanned {width * 1000:.1f} mm (partly hidden?): not recorded")
+                    receipt["objects"][k]["closing_rejected"] = [float(f["xy"][ci]), float(f["size"][ci])]
+                else:
+                    n = fine_grasp.add_sample(args.arm, ci, f["xy"][ci])
+                    print(f"[fine grasp] centred by the jaw: the object reads {f['xy'][ci] * 1000:+.1f} mm along the "
+                          f"closing axis, face {f['size'][ci] * 1000:.1f} mm wide (the camera's error there; "
+                          f"{n} grasp(s) recorded)")
+                    receipt["objects"][k]["closing_reading"] = float(f["xy"][ci])
+                state, t_close = grip_command(gripper, gripper.close_jaw)
+                print(("picked again" if state == GRIP_STATE_CAUGHT else f"grip state {state} on closing again")
+                      + f" (jaw closed in {t_close:.2f} s)")
+                receipt["objects"][k].update(grip_state=int(state), grasped=state == GRIP_STATE_CAUGHT)
+                try:
+                    receipt["objects"][k]["jaw_width"] = float(gripper.read_position()) / 1000.0 * JAW_OPEN
+                except Exception:  # noqa: BLE001
+                    pass
+                held = receipt["objects"][k].get("jaw_width")
             if state == GRIP_STATE_CAUGHT and held is not None and held < JAW_HELD_MIN * width and not args.dry_run:
                 # caught, but far narrower than the object: a corner or an edge, not its two faces
                 receipt["objects"][k].update(grasped=False, grasp_problem="jaw closed to "
@@ -1422,6 +1882,16 @@ def main():
                 grip_command(gripper, lambda: gripper.move_to(jaw_for(pl["jaw_width"])))
                 mover.go([mover.travel(T_to_pose(T_pre))], "lift (nothing held)")
                 raise RuntimeError(f"object {k + 1} not held: " + receipt["objects"][k]["grasp_problem"]
+                                   + "; it may have been pushed - it was not carried")
+            if (state != GRIP_STATE_CAUGHT and held is not None and held < JAW_HELD_MIN * width
+                    and not args.dry_run):  # closed past the object: nothing between the fingers
+                receipt["objects"][k].update(grasped=False, grasp_problem=f"jaw closed to {held * 1000:.0f} mm "
+                                             f"(grip state {state}) on an object measured {width * 1000:.0f} mm wide")
+                print(f"MISSED: the jaw closed to {held * 1000:.0f} mm, the object is {width * 1000:.0f} mm wide - "
+                      "opening, nothing is carried")
+                grip_command(gripper, lambda: gripper.move_to(jaw_for(pl["jaw_width"])))
+                mover.go([mover.travel(T_to_pose(T_pre))], "lift (nothing held)")
+                raise RuntimeError(f"object {k + 1} missed: " + receipt["objects"][k]["grasp_problem"]
                                    + "; it may have been pushed - it was not carried")
             if args.hold:
                 mover.go([mover.travel(T_to_pose(T_pre))], "lift")
@@ -1436,14 +1906,35 @@ def main():
                     R_g = T_grasp[:3, :3]
                     R_place = min((stack_R @ cv2.Rodrigues(np.array([0.0, 0.0, q * np.pi / 2]))[0] for q in range(4)),
                                   key=lambda R: np.linalg.norm(cv2.Rodrigues(R_g.T @ R)[0]))
+                    if pk is not None:
+                        R_place = pk["R"]  # the yaw the pocket was seen at (its camera error then cancels)
                     print(f"stacking on {stack_h * 100:.1f} cm at {np.round(stack_xy, 3).tolist()}, wrist turn "
                           f"{np.degrees(np.linalg.norm(cv2.Rodrigues(R_g.T @ R_place)[0])):.0f} deg on the way")
+                    if pk is not None:
+                        # The nut and the pocket were both measured by the wrist camera from the look height: its
+                        # error is in both and cancels - except along the closing axis, where the jaw has centred
+                        # the nut on the pinch point. There the camera's error (read after this grasp with the jaw
+                        # reopened; else the learned one) is taken off the pocket's position. On top: what earlier
+                        # insertions measured (insert_<arm>.json), in the gripper frame.
+                        e_c = receipt["objects"][k].get("closing_reading")
+                        src = "this grasp"
+                        if e_c is None:
+                            got = fine_grasp.samples_of(args.arm, ci)
+                            e_c, src = (float(np.median(got)), f"median of {len(got)} grasps") if got else (0.0, "none")
+                        off_tcp = insert.load_offset(args.arm)
+                        target = target.copy()
+                        target[:2] -= R_place[:2, ci] * e_c
+                        target[:2] += R_place[:2, :2] @ off_tcp
+                        receipt["objects"][k]["insert"] = {"offset_tcp": off_tcp.tolist(), "closing_error": e_c}
+                        print(f"[insert] into the pocket, squared with it: camera error along the closing axis "
+                              f"{e_c * 1000:+.1f} mm ({src}) taken off; learned place offset "
+                              f"({off_tcp[0] * 1000:+.1f}, {off_tcp[1] * 1000:+.1f}) mm (gripper x, y)")
                 # --verify-place: after the release, look at the placed object once before going back
                 look_v = None
                 surface = table_z + max(0.0, float(target[2])) if target[2] < TABLE_SNAP else table_z + target[2] + (
                     0.0 if stack_xy is not None else 0.005)
                 top_expected = float(surface + (top_z - pl["bottom_z"]))
-                if args.verify_place and last:
+                if (args.verify_place or pk is not None) and last:
                     T_rel = T_grasp.copy()
                     if R_place is not None:
                         T_rel[:3, :3] = R_place
@@ -1459,12 +1950,40 @@ def main():
                         print(f"no check view of the placed object ({e}): not checked")
                     finally:
                         VIEW_OFFSETS = views_before
+                fine, fine_log = None, []
+                own_h = float(top_z - pl["bottom_z"])
+                held_box = (float(width), float(pl.get("width_alt") or width), own_h, bool(pl.get("round")))
+                if args.fine_place and stack_xy is not None and stack_box is not None and not args.dry_run:
+                    def fine(T_hover, surface_z, box=stack_box, R_t=stack_R, xy_t=stack_xy.copy()):
+                        c = T_hover[:3, ci]
+                        # the target's size along the jaw's closing direction / across it (it is squared up)
+                        along = abs(float(R_t[:2, ci] @ c[:2])) > 0.707
+                        t_half = (box[0] / 2, box[1] / 2) if along else (box[1] / 2, box[0] / 2)
+                        bottom = surface_z + 0.003 + fine_place.FINE_HOVER
+                        snap = top_snapshot(args.arm)
+                        if args.receipt:  # kept with the run, so a look can be measured again
+                            try:
+                                snap.save(f"{os.path.splitext(args.receipt)[0]}_fine{len(fine_log) + 1}.npz")
+                            except Exception as e:  # noqa: BLE001 - a full disk must not stop a place
+                                print(f"[fine] photo not saved: {e}")
+                        m = fine_place.measure(
+                            snap,
+                            {"xy": T_hover[:2, 3], "z": (bottom, float(T_hover[2, 3]) - 0.003),
+                             "half": (held_box[0] / 2, held_box[1] / 2), "round": held_box[3]},
+                            {"xy": xy_t, "z": (surface_z - box[2], surface_z), "half": t_half, "round": box[3]}, c)
+                        fine_log.append(m)
+                        return m
+                elif args.fine_place and stack_xy is not None:
+                    print("[fine] the target's size is not known: placing as planned")
                 T_placed = place_object(mover, gripper, T_grasp, T_pre, table_z, target, look,
                                         args.reach == "box", R_place, known_height=stack_xy is not None,
                                         retreat=last and look_v is None, line=args.path == "line",
                                         clear=float(top_z - T_grasp[2, 3]) + RELEASE_CLEAR,
                                         release_to=jaw_for(max(width, plans[k + 1]["jaw_width"] if not last else 0.0)),
-                                        bottom_z=pl["bottom_z"])
+                                        bottom_z=pl["bottom_z"], fine=fine)
+                if fine_log:
+                    receipt["objects"][k]["fine"] = fine_log
+                stack_box = held_box  # the next object goes onto this one
                 # The released object now sits on the stack: its height adds to the stack.
                 if stack_xy is None:  # first object: on the table, or on the clicked surface (+ release margin)
                     stack_h = 0.0 if place[2] < TABLE_SNAP else place[2] + 0.005
@@ -1498,6 +2017,11 @@ def main():
                         VIEW_OFFSETS, views_before = VIEW_OFFSETS_1, VIEW_OFFSETS
                         pcd_v, _ = scan(mover, rtde_r, cam, T_tcp_cam, z_offset, xy_offset=xy_offset,
                                         fuse=args.fusion, focus_xy=T_placed[:2, 3])
+                        if pk is not None:  # did it go in? and where is it against the pocket (one scan)
+                            check.update(insert_check(np.asarray(pcd_v.points), pk, receipt["base"]["pocket"]["top_z"],
+                                                      float(top_z - pl["bottom_z"]), R_place, args.arm))
+                            receipt["objects"][k]["insert"].update(check)
+                            raise _Checked()
                         obj_v, table_v, plane_v = find_object(pcd_v, T_placed[:2, 3])
                         info_v = {}
                         T_v, width_v, top_v = plan_grasp(obj_v, table_v, T_placed[:3, :3], args.depth, args.clearance,
@@ -1511,6 +2035,8 @@ def main():
                         print(f"placed object measured: {np.hypot(err[0], err[1]) * 1000:.1f} mm from its target in "
                               f"x-y ({err[0] * 1000:+.1f}, {err[1] * 1000:+.1f}), top {err[2] * 1000:+.1f} mm"
                               + ("" if check["ok"] else " - NOT where it should be"))
+                    except _Checked:
+                        pass
                     except RuntimeError as e:
                         check["error_text"] = str(e)
                         print(f"placed object not found by the check view: {e}")
@@ -1519,9 +2045,15 @@ def main():
                     mover.go(retreat_wps(mover, pose_to_T(rtde_r.getActualTCPPose()), look), "retreat")
                 if not last:
                     nxt = plans[k + 1]["T_grasp"]
-                    if not mover.go(transfer_wps(mover, T_placed, nxt, clear=float(top_z - T_grasp[2, 3]) + RELEASE_CLEAR,
-                                                 top_next=float(plans[k + 1]["top_z"])),
-                                    f"release -> grasp object {k + 2}"):
+                    plans[k + 1]["descent"] = descent_look(args, mover, rtde_r, cam, T_tcp_cam, plans[k + 1], ci)
+                    try:
+                        reached = mover.go(transfer_wps(mover, T_placed, nxt,
+                                                        clear=float(top_z - T_grasp[2, 3]) + RELEASE_CLEAR,
+                                                        top_next=float(plans[k + 1]["top_z"])),
+                                           f"release -> grasp object {k + 2}")
+                    finally:
+                        end_look(mover, plans[k + 1]["descent"])
+                    if not reached:
                         raise RuntimeError("move to the next object failed")
             if place is None:
                 mover.go([mover.travel(T_to_pose(T_pre))], "lift")
@@ -1536,6 +2068,11 @@ def main():
         receipt["status"] = "dry_run" if args.dry_run else "failed" if missed else "succeeded"
         if missed:
             receipt["error"] = f"grip did not detect an object: object(s) {missed}"
+        ins = receipt["objects"][-1].get("insert") if pk is not None else None
+        if ins is not None and not args.dry_run and not missed and not ins.get("inserted"):
+            receipt["status"] = "failed"
+            receipt["error"] = ("not inserted: " + (ins.get("why") or "the check view did not see it")
+                                + ("; it stands out of the block at the pocket" if ins.get("part_xy") else ""))
     except BaseException as e:
         receipt.update(status="failed", error=f"{type(e).__name__}: {e}")
         raise
